@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read  # Download archived production decision frames for research only.
 
 concurrency:
   group: paper-shadow-research
@@ -30,9 +31,10 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Compare four research-only entry policies
         env:
+          GH_TOKEN: ${{ github.token }}
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
-        run: python -m audit.shadow
+        run: python -m audit.shadow --recover-snapshots
       - name: Audit exchange-calendar coverage
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}

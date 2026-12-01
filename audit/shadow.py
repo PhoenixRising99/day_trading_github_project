@@ -171,25 +171,65 @@ def main():
     parser.add_argument("--start", type=date.fromisoformat, default=date(2026, 11, 24))
     parser.add_argument("--end", type=date.fromisoformat, default=datetime.now(ET).date())
     parser.add_argument("--output", type=Path, default=Path("audit_outputs/shadow.json"))
+    parser.add_argument("--recover-snapshots", action="store_true",
+                        help="Supplement absent historical bars from bounded archived production frames.")
     args = parser.parse_args()
     # Keep the comparison window fixed and recover recently missed scheduled
     # runs. yfinance's intraday history is limited; never claim missing dates
     # were evaluated. The workflow runs weekly as well as daily.
     sessions = completed_sessions(args.start, args.end)
     days = []
-    if sessions:
-        raw = fetch_intraday_data(WATCHLIST, period="60d", interval=CONFIG.interval,
-                                  timezone=CONFIG.timezone)
+    recovery = {"enabled": args.recover_snapshots, "bars_added": 0}
+    def evaluate(raw):
+        results = []
         available_days = sorted(raw["timestamp"].dt.date.unique())
         for day, close in sessions.items():
             d = date.fromisoformat(day)
             warmup = [x for x in available_days if x <= d][-5:]
             if len(warmup) < 5 or d not in warmup:
-                days.append({"date": day, "status": "missing_warmup_or_session", "policies": {}})
+                results.append({"date": day, "status": "missing_warmup_or_session", "policies": {}})
                 continue
             frame = add_indicators(raw[raw["timestamp"].dt.date.isin(warmup)].copy())
-            days.append(run_session(frame, d, datetime.fromisoformat(close)))
-    report = {"summary": summarize(days), "sessions": days}
+            results.append(run_session(frame, d, datetime.fromisoformat(close)))
+        return results
+    if sessions:
+        raw = fetch_intraday_data(WATCHLIST, period="60d", interval=CONFIG.interval,
+                                  timezone=CONFIG.timezone)
+        days = evaluate(raw)
+        if args.recover_snapshots:
+            incomplete = [date.fromisoformat(d["date"]) for d in days if d["status"] != "complete"]
+            recovery["original_complete_sessions"] = len(days) - len(incomplete)
+            if incomplete:
+                from tempfile import TemporaryDirectory
+                from audit.shadow_archive import download_snapshots, supplement
+                # Include nearby later session snapshots that carry prior-day
+                # warmup bars; downloads are capped and failures are explicit.
+                all_dates = [date.fromisoformat(d) for d in sessions]
+                requested = [d for d in all_dates
+                             if any(0 <= (d - missing).days <= 7 for missing in incomplete)]
+                with TemporaryDirectory() as tmp:
+                    paths, download = download_snapshots(requested, Path(tmp))
+                    repaired, details = supplement(
+                        raw, paths, timezone_name=CONFIG.timezone,
+                        relevant_dates=incomplete,
+                    )
+                    recovery.update(download)
+                    recovery.update(details)
+                    # Preserve already-complete primary results, only re-evaluate
+                    # dates previously excluded for data gaps.
+                    if details["bars_added"]:
+                        rerun = {d["date"]: d for d in evaluate(repaired)}
+                        days = [
+                            ({**rerun[d["date"]], "data_source": "yfinance_plus_archived_bars"}
+                             if d["status"] != "complete" else {**d, "data_source": "yfinance"})
+                            for d in days
+                        ]
+            recovery["recovered_complete_sessions"] = (
+                sum(d["status"] == "complete" for d in days)
+                - recovery["original_complete_sessions"]
+            )
+    report = {"summary": summarize(days), "sessions": days, "snapshot_recovery": recovery}
+    print("SHADOW_SNAPSHOT_RECOVERY=" + json.dumps(recovery), flush=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")
     print("SHADOW_RESEARCH=" + json.dumps(report["summary"]), flush=True)

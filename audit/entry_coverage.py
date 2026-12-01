@@ -43,6 +43,11 @@ def summarize_coverage(events: list[dict], expected_sessions=None) -> dict:
             continue
         stamp = datetime.fromisoformat(timestamp).astimezone(ET)
         by_day[stamp.date().isoformat()].append(event)
+    noncalendar_dates = []
+    if expected_sessions is not None:
+        allowed = set(expected_sessions)
+        noncalendar_dates = sorted(set(by_day) - allowed)
+        by_day = defaultdict(list, {d: rows for d, rows in by_day.items() if d in allowed})
     days = []
     for day in expected_sessions or []:
         by_day.setdefault(day, [])
@@ -107,6 +112,7 @@ def summarize_coverage(events: list[dict], expected_sessions=None) -> dict:
         "days_with_entry_records": sum(d["entry_decisions"] > 0 for d in days),
         "days_without_trades": sum(d["entry_decisions"] > 0 and not d["order_filled"] for d in days),
         "calendar_sessions_checked": len(expected_sessions) if expected_sessions is not None else None,
+        "records_outside_completed_calendar_sessions": noncalendar_dates,
         "missing_entire_sessions": [d["date"] for d in days if d["coverage_classification"] == "missing_entire_session"],
         "fully_observed_no_signal_days": sum(
             d["coverage_classification"] == "complete_observed_no_signal" for d in days

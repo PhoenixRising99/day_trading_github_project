@@ -202,8 +202,11 @@ separate, larger and non-overlapping validation sample.
   order query raises an error; only a confirmed 404 on a client-order lookup
   means not found. Order submissions are not blindly retried.
 - A failed cycle is reported and the next scheduled cycle attempts normal
-  reconciliation. State is committed first; a failed publication stops the
-  session. An unresolved sell or terminal partial fill requires attention.
+  reconciliation. Transient publication failure retains the runner's local
+  committed state and disables new entries; the monitor continues reconciling
+  known positions. Publication retries use 5/15/30-second backoff. Conflicting
+  remote trading-state changes or local persistence failures stop the session;
+  no force-push is used. Unresolved sells and terminal partial fills require attention.
 - Exit intent is stored before a sell submission, enabling reconciliation
   if the request was accepted but its response was lost.
 - The weekly coverage audit uses Alpaca's exchange calendar starting
@@ -247,3 +250,7 @@ runner startup time. The watchdog does not submit orders.
 No production strategy thresholds or position sizes were changed by these
 research upgrades. The shadow comparison is exploratory; do not select
 a policy solely from the in-sample result.
+
+### December 1 monitoring incident repair
+
+The watchdog checks for queued, requested, waiting, pending or running production trading jobs before dispatching a replacement with `recovery_mode=true` and `session_mode=true`. Recovery skips all entries and preserves paper-only execution guards. The serialized trading runner checks out current main. Repeated stale-heartbeat alerts are deduplicated by heartbeat and elapsed incident hour using a best-effort Actions cache marker; repeated incidents still emit warnings, and dispatch or cache failures remain visible. A clean run with a duplicate alert does **not** establish healthy monitoring. No protection rule or strategy threshold was changed. Keep the three existing cron-job.org schedules. If a repository conflict or a persistent platform outage prevents recovery, inspect broker orders and local session artifacts manually; no GitHub-hosted watchdog can guarantee continuity through a GitHub outage.

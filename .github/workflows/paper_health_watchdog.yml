@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  actions: write  # Allows guarded monitor-only recovery dispatch.
 
 concurrency:
   group: alpaca-paper-health-watchdog
@@ -31,6 +32,8 @@ jobs:
     steps:
       - name: Check out paper monitoring state
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -43,9 +46,41 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Check recent committed monitor heartbeat
+      - name: Check heartbeat and request guarded recovery
+        id: heartbeat
         if: ${{ github.event_name != 'workflow_run' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python -m daytrading.health_watchdog
+
+      - name: Restore incident notification marker
+        if: ${{ steps.heartbeat.outputs.incident != '' }}
+        id: incident
+        uses: actions/cache/restore@v4
+        with:
+          path: .watchdog-alert-marker
+          key: ${{ steps.heartbeat.outputs.incident }}
+
+      - name: Record first alert in this incident hour
+        if: ${{ steps.heartbeat.outputs.incident != '' && steps.incident.outputs.cache-hit != 'true' }}
+        run: printf 'notified\n' > .watchdog-alert-marker
+
+      - name: Save notification marker
+        if: ${{ steps.heartbeat.outputs.incident != '' && steps.incident.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .watchdog-alert-marker
+          key: ${{ steps.heartbeat.outputs.incident }}
+
+      - name: Surface new or prolonged monitoring incident
+        if: ${{ steps.heartbeat.outputs.incident != '' && steps.incident.outputs.cache-hit != 'true' }}
+        run: |
+          echo "::error::Paper monitoring incident. Check heartbeat and recovery logs."
+          exit 1
+
+      - name: Repeated incident remains unresolved
+        if: ${{ steps.heartbeat.outputs.incident != '' && steps.incident.outputs.cache-hit == 'true' }}
+        run: echo "::warning::Same monitoring incident remains unresolved; duplicate failure notification suppressed."
 
       - name: Alert on failed trading workflow
         if: ${{ github.event_name == 'workflow_run' }}

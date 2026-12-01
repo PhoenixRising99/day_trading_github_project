@@ -404,6 +404,23 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
     # Reconcile a potentially accepted exit before attempting new protection or
     # submitting another sell. A timeout is not proof that the broker rejected it.
     intent = state.get("exit_intent") or {}
+    # After an unpublished exit, the fresh runner may lack the saved intent.
+    # Check the deterministic exit ID before treating an absent position as flat.
+    if not intent.get("client_order_id"):
+        recovered_id = f"paper-exit-{symbol}-{state.get('signal_date', '')}"
+        candidate = broker.get_order_by_client_order_id(recovered_id)
+        if candidate:
+            if (str(candidate.get("symbol", "")).upper() != symbol
+                    or str(candidate.get("side", "")).lower() != "sell"):
+                raise RuntimeError("Deterministic exit ID does not match the tracked paper position.")
+            if (str(candidate.get("status", "")).lower() == "filled"
+                    and abs(_safe_float(candidate.get("filled_qty")) - _safe_float(state.get("qty"))) >= 0.000001):
+                return _write_and_return("alpaca_paper_position_monitor", {
+                    "paper_only": True, "action": "exit_pending_or_partial",
+                    "reason": "recovered_exit_quantity_mismatch",
+                    "symbol": symbol, "timestamp_et": now_et.isoformat(),
+                }, timestamp_tag)
+            intent = {"client_order_id": recovered_id, "reason": "recovered_unpublished_exit"}
     if intent.get("client_order_id"):
         prior = broker.get_order_by_client_order_id(intent["client_order_id"])
         prior_status = str(prior.get("status", "")).lower()
@@ -414,6 +431,17 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
                     "reason": "exit_filled_position_snapshot_still_visible",
                     "symbol": symbol, "timestamp_et": now_et.isoformat(),
                 }, timestamp_tag)
+            # A resting stop must be confirmed terminal before closing state.
+            stop = _protective_snapshot(broker, state)
+            if state.get("protective_stop_order_id") or state.get("protective_stop_client_order_id"):
+                if str(stop.get("status", "")).lower() not in {"canceled", "cancelled", "expired", "rejected", "filled"}:
+                    stop = _cancel_protective_stop(broker, state)
+                if str(stop.get("status", "")).lower() not in {"canceled", "cancelled", "expired", "rejected", "filled"}:
+                    return _write_and_return("alpaca_paper_position_monitor", {
+                        "paper_only": True, "action": "reconciliation_blocked_unconfirmed_stop",
+                        "symbol": symbol, "timestamp_et": now_et.isoformat(),
+                    }, timestamp_tag)
+                _save_protective_snapshot(state, stop)
             _record_closed_state(
                 state, reason=intent["reason"], now_et=now_et,
                 client_order_id=intent["client_order_id"],

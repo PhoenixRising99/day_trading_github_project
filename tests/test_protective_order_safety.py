@@ -49,6 +49,7 @@ class ProtectiveOrderSafetyTests(unittest.TestCase):
         }
         broker = MagicMock()
         broker.open_positions.return_value = [{"symbol": "NVDA", "qty": "0.1"}]
+        broker.get_order_by_client_order_id.return_value = {}
         broker.get_order_snapshot.return_value = {"id": "stop-123", "status": "new"}
         broker.cancel_order.return_value = {"id": "stop-123", "cancel_error": "timeout"}
         now = pd.Timestamp.now(tz="America/New_York")

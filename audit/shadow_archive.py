@@ -105,11 +105,15 @@ def download_snapshots(session_dates, destination: Path):
     for run_id in ids[:MAX_RUNS]:
         directory = destination / str(run_id)
         directory.mkdir(parents=True, exist_ok=True)
-        result = subprocess.run(
-            ["gh", "run", "download", str(run_id), "--repo", repo,
-             "--pattern", "alpaca-paper-trading-session-*", "--dir", str(directory)],
-            capture_output=True, text=True, timeout=120,
-        )
+        try:
+            result = subprocess.run(
+                ["gh", "run", "download", str(run_id), "--repo", repo,
+                 "--pattern", "alpaca-paper-trading-session-*", "--dir", str(directory)],
+                capture_output=True, text=True, timeout=45,
+            )
+        except subprocess.TimeoutExpired:
+            errors.append({"run_id": run_id, "reason": "artifact_download_timed_out"})
+            continue
         if result.returncode:
             errors.append({"run_id": run_id, "reason": "artifact_unavailable"})
     return list(destination.rglob("market_snapshots/*.csv.gz")), {

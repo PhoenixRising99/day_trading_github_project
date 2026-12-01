@@ -406,13 +406,20 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
     intent = state.get("exit_intent") or {}
     # After an unpublished exit, the fresh runner may lack the saved intent.
     # Check the deterministic exit ID before treating an absent position as flat.
-    if not intent.get("client_order_id") and symbol not in open_positions:
+    if not intent.get("client_order_id"):
         recovered_id = f"paper-exit-{symbol}-{state.get('signal_date', '')}"
         candidate = broker.get_order_by_client_order_id(recovered_id)
-        if (candidate and str(candidate.get("status", "")).lower() == "filled"
-                and str(candidate.get("symbol", "")).upper() == symbol
-                and str(candidate.get("side", "")).lower() == "sell"
-                and abs(_safe_float(candidate.get("filled_qty")) - _safe_float(state.get("qty"))) < 0.000001):
+        if candidate:
+            if (str(candidate.get("symbol", "")).upper() != symbol
+                    or str(candidate.get("side", "")).lower() != "sell"):
+                raise RuntimeError("Deterministic exit ID does not match the tracked paper position.")
+            if (str(candidate.get("status", "")).lower() == "filled"
+                    and abs(_safe_float(candidate.get("filled_qty")) - _safe_float(state.get("qty"))) >= 0.000001):
+                return _write_and_return("alpaca_paper_position_monitor", {
+                    "paper_only": True, "action": "exit_pending_or_partial",
+                    "reason": "recovered_exit_quantity_mismatch",
+                    "symbol": symbol, "timestamp_et": now_et.isoformat(),
+                }, timestamp_tag)
             intent = {"client_order_id": recovered_id, "reason": "recovered_unpublished_exit"}
     if intent.get("client_order_id"):
         prior = broker.get_order_by_client_order_id(intent["client_order_id"])

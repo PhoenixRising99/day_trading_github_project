@@ -79,6 +79,29 @@ def risk_summary(ledger: pd.DataFrame) -> dict:
     return result
 
 
+def latency_summary(ledger: pd.DataFrame) -> dict:
+    """Time gaps are not measurements of spread or execution costs."""
+    result = {}
+    for name, first, last in [
+        ("entry_submit_to_fill", "entry_order_submitted_at", "entry_order_filled_at"),
+        ("exit_decision_to_submit", "exit_decision_at_et", "exit_order_submitted_at"),
+        ("exit_submit_to_fill", "exit_order_submitted_at", "exit_order_filled_at"),
+    ]:
+        if first not in ledger or last not in ledger:
+            continue
+        start = pd.to_datetime(ledger[first], utc=True, errors="coerce", format="mixed")
+        end = pd.to_datetime(ledger[last], utc=True, errors="coerce", format="mixed")
+        seconds = (end - start).dt.total_seconds().dropna()
+        # A resting protective stop can predate the exit observation.
+        if name == "exit_decision_to_submit":
+            seconds = seconds.loc[~ledger.loc[seconds.index, "exit_reason"].eq("stop_loss_broker")]
+        if not seconds.empty:
+            result[name] = {"observations": len(seconds),
+                            "median_seconds": round(float(seconds.median()), 6),
+                            "max_seconds": round(float(seconds.max()), 6)}
+    return result
+
+
 def summarize_ledger(ledger: pd.DataFrame) -> dict:
     profits = ledger["realized_pnl"].astype(float)
     winners = profits[profits > 0]
@@ -116,6 +139,7 @@ def summarize_ledger(ledger: pd.DataFrame) -> dict:
         "completed_trades": int(len(ledger)),
         "excluded_nonfilled_or_legacy_rows": ledger.attrs.get("excluded_rows"),
         "risk_and_cost_sensitivity": risk_summary(ledger),
+        "execution_latency": latency_summary(ledger),
         "gross_winners": round(gross_win, 6),
         "gross_losers": round(-gross_loss, 6),
         "average_winner": round(float(winners.mean()), 6) if len(winners) else None,

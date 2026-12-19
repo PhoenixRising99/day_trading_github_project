@@ -10,7 +10,7 @@ from typing import Any
 import pandas as pd
 
 from daytrading.broker import AlpacaPaperBroker
-from daytrading.broker.validation import TERMINAL, quantity
+from daytrading.broker.validation import TERMINAL, number, quantity
 from daytrading.config import CONFIG, STRATEGY_PARAMS, WATCHLIST
 from daytrading.diagnostics import compact_scan, selected_features, write_event
 from daytrading.paper import paper_scan
@@ -489,7 +489,10 @@ def run_single_strategy_attempt(
 
     final_order = order_result.get("final_order", {})
     final_status = str(final_order.get("status", "")).lower()
-    filled_qty = _safe_float(final_order.get("filled_qty"))
+    if (final_order.get("symbol") != signal["symbol"] or final_order.get("side") != "buy"
+            or final_order.get("client_order_id") != client_order_id):
+        raise RuntimeError("Entry response mismatch. Check broker order history.")
+    filled_qty = float(number(final_order.get("filled_qty")))
     fill_price = _safe_float(final_order.get("filled_avg_price"))
 
     if not math.isfinite(filled_qty) or filled_qty < 0:
@@ -543,7 +546,7 @@ def run_single_strategy_attempt(
         "market_data_alignment": alignment,
     }
 
-    # Persist the filled position before attempting optional broker-side
+    # Persist the filled position before attempting broker-side
     # protection. The monitor can recover protection if that second API call
     # fails, but it cannot safely recover a fill that was never written locally.
     state_path = save_open_position_state(new_state)

@@ -278,3 +278,62 @@ class MonitorSafety(unittest.TestCase):
             path.write_text(bad)
             with self.assertRaises(ValueError):
                 position_state.load_open_position_state()
+
+
+class EntryThroughExit(unittest.TestCase):
+    """Run both actual jobs against one scripted paper broker and local files."""
+
+    def test_end_to_end_dollar_sizing_and_full_reconciliation(self):
+        tmp = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(position_state, "state_path", return_value=tmp / "state.json"))
+        self.enterContext(patch.object(monitor, "logs_dir", return_value=tmp))
+        self.enterContext(patch.object(entry, "logs_dir", return_value=tmp))
+        for module in (entry, monitor):
+            self.enterContext(patch.object(module, "write_event", return_value={"id": "fixture"}))
+        self.enterContext(patch("builtins.print"))
+        self.enterContext(patch.object(entry, "is_entry_window_now", return_value=True))
+        self.enterContext(patch.object(entry, "_today_str", return_value="2026-12-18"))
+        self.enterContext(patch.object(entry, "_expected_completed_timestamp",
+                                       return_value=NOW.replace(hour=10, minute=15)))
+        signal = {"symbol": SYMBOL, "signal": True, "signal_date": "2026-12-18",
+                  "data_timestamp": "2026-12-18T10:15:00-05:00", "setup_score": 12,
+                  "setup_max_score": 14, "volume_ratio": 0.33, "shares_preview": 0.033333,
+                  "position_value_preview": 24., "entry_preview": 720.,
+                  "stop_loss_preview": 712.8, "take_profit_preview": 729.72}
+        frame = pd.DataFrame([signal])
+        alignment = {"market_context_aligned": True, "missing_or_stale_symbols": [],
+                     "expected_data_timestamp": signal["data_timestamp"], "aligned_symbols": WATCHLIST}
+        self.enterContext(patch.object(entry, "_run_aligned_scan",
+                                       return_value=(frame, frame, tmp / "scan", alignment, 1)))
+        broker = MagicMock(spec=AlpacaPaperBroker)
+        self.enterContext(patch.object(AlpacaPaperBroker, "from_env", return_value=broker))
+        broker.clock_snapshot.return_value = {"is_open": True}
+        broker.strategy_entry_submitted_for_date.return_value = False
+        broker.open_positions.side_effect = [[], [], [position()], [position()], []]
+        broker.open_orders.return_value = []
+        broker.get_order_by_client_order_id.return_value = {}
+        broker.submit_market_buy.return_value = {
+            "final_order": {"symbol": SYMBOL, "side": "buy", "client_order_id": ENTRY,
+                            "filled_qty": QTY, "filled_avg_price": "720", "status": "filled",
+                            "filled_at": "2026-12-18T15:20:49.241910Z", "submitted_at": "2026-12-18T15:20:49Z"}}
+        broker.submit_protective_stop_sell.return_value = {"final_order": stop()}
+        broker.get_order_snapshot.return_value = stop()
+        broker.cancel_order.return_value = stop("canceled")
+        broker.submit_market_sell.return_value = {"final_order": dict(
+            exit_fill(), submitted_at="2026-12-18T20:55:00Z", filled_at="2026-12-18T20:55:01Z")}
+        entry.run_single_strategy_attempt(period="5d", confirm=ENTRY_CONFIRM_VALUE,
+                                          allow_outside_entry_window=False)
+        self.assertEqual(broker.submit_market_buy.call_args.kwargs["notional"], 24)
+        self.assertEqual(broker.submit_protective_stop_sell.call_args.kwargs["qty"], float(QTY))
+        self.assertEqual(position_state.load_open_position_state()["status"], "open")
+        with patch.object(monitor, "_market_cutoff_et", return_value=NOW - pd.Timedelta(days=365)):
+            result = monitor.run_position_monitor(period="5d", confirm=EXIT_CONFIRM_VALUE)
+        self.assertEqual(result["action"], "closed_position")
+        self.assertEqual(broker.submit_market_sell.call_args.kwargs["qty"], float(QTY))
+        saved = position_state.load_open_position_state()
+        self.assertEqual(saved["closed_at_et"], "2026-12-18T15:55:01-05:00")
+        from audit.replay import load_ledger, latency_summary
+        ledger = load_ledger(tmp / "alpaca_paper_exit_log.csv")
+        self.assertEqual(len(ledger), 1)
+        self.assertAlmostEqual(latency_summary(ledger)["entry_submit_to_fill"]["median_seconds"], 0.24191)
+        self.assertEqual(latency_summary(ledger)["exit_submit_to_fill"]["max_seconds"], 1)

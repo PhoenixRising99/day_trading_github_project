@@ -55,6 +55,10 @@ def monitoring_gaps(events):
 def complete_scan(e):
     rows = e.get("scan_summary") or []
     context = e.get("market_data_alignment") or {}
+    expected = context.get("expected_data_timestamp")
+    if expected and (context.get("spy_context_timestamp") != expected
+                     or any(r.get("data_timestamp") != expected for r in rows)):
+        return False
     return (len(rows) == len(WATCHLIST) and {r.get("symbol") for r in rows} == set(WATCHLIST)
             and context.get("market_context_aligned") and not context.get("missing_or_stale_symbols")
             and all(r.get("aligned_to_expected_bar") and r.get("input_complete", True)

@@ -75,25 +75,30 @@ def run_session(frame: pd.DataFrame, session_date: date, close: datetime, *,
     if missing:
         return {"date": session_date.isoformat(), "status": "incomplete_market_data",
                 "missing_bars": missing, "policies": {}}
+    # Calculate each decision once so all policies see identical scored
+    # candidates. This also makes longer chronological replays cheaper.
+    ranked = {}
+    for ts in stamps:
+        if not is_entry_window(ts):
+            continue
+        candidates = []
+        for _, row in rows[ts].iterrows():
+            if row["symbol"] not in WATCHLIST:
+                continue
+            setup = evaluate_long_setup(row, STRATEGY_PARAMS)
+            if setup["raw_signal"]:
+                candidates.append((row, setup))
+        ranked[ts] = sorted(candidates, key=lambda item: (
+            -item[1]["score"], -round(float(item[0]["volume_ratio"]), 2), str(item[0]["symbol"])))
     results = {}
     for name, (min_score, require_volume) in POLICIES.items():
         selected = None
-        for ts in stamps:
-            if not is_entry_window(ts):
-                continue
-            candidates = []
-            for _, row in rows[ts].iterrows():
-                setup = evaluate_long_setup(row, STRATEGY_PARAMS)
-                if not setup["raw_signal"] or setup["score"] < min_score:
-                    continue
-                if require_volume and "volume_confirmation" not in setup["passed"]:
-                    continue
-                candidates.append((row, setup))
+        for ts, ranked_rows in ranked.items():
+            candidates = [(row, setup) for row, setup in ranked_rows
+                          if setup["score"] >= min_score
+                          and (not require_volume or "volume_confirmation" in setup["passed"])]
             if not candidates:
                 continue
-            candidates.sort(key=lambda item: (-item[1]["score"],
-                                               -round(float(item[0]["volume_ratio"]), 2),
-                                               str(item[0]["symbol"])))
             row, setup = candidates[0]
             symbol = str(row["symbol"])
             execution_time = ts + pd.Timedelta(minutes=5)

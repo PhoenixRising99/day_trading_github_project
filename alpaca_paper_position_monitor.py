@@ -276,7 +276,9 @@ def _record_closed_state(
     decision = (state.get("exit_intent") or {}).get("decision_at") or now_et.isoformat()
     state["status"] = "closed"
     state["closed_reason"] = reason
-    state["closed_at_et"] = now_et.isoformat()
+    filled_at = final_order.get("filled_at")
+    closed = pd.Timestamp(filled_at).tz_convert(CONFIG.timezone) if filled_at else now_et
+    state["closed_at_et"] = closed.isoformat()
     state["exit_fill_price"] = exit_fill_price or None
     state["exit_filled_qty"] = filled_qty
     state["exit_filled_at"] = final_order.get("filled_at", "")
@@ -395,6 +397,9 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
 
     if not state or state.get("status") != "open":
         if not open_positions:
+            # A timed-out buy or an orphaned stop can exist while flat.
+            if any(str(o.get("client_order_id", "")).startswith("paper-") for o in broker.open_orders()):
+                return report("reconciliation_required", "open_strategy_order_without_position")
             return report("none", "no_open_position_tracked")
         recovered = _recover_orphaned_strategy_position(
             broker, open_positions=open_positions, now_et=now_et, previous=state,
@@ -675,6 +680,7 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
     # below will observe no remaining broker position.
     if confirm != EXIT_CONFIRM_VALUE or not broker.exit_submission_enabled():
         return report("exit_blocked_unauthorized", "exit_disabled_protection_preserved")
+    decision_at = pd.Timestamp.now(tz=CONFIG.timezone).isoformat()
     broker.assert_account_can_trade()
     protective_cancel = _cancel_protective_stop(broker, state, confirm=confirm)
     cancel_status = str(protective_cancel.get("status", "")).lower()
@@ -787,7 +793,7 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
         "client_order_id": client_order_id, "reason": exit_reason,
         "evaluated_bar": str(latest["timestamp"]) if latest is not None else "",
         "evaluated_close": float(latest["close"]) if latest is not None else None,
-        "decision_at": now_et.isoformat(),
+        "decision_at": decision_at,
     }
     save_open_position_state(state)
     order_result = broker.submit_market_sell(

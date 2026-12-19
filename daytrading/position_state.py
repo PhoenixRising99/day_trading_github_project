@@ -27,7 +27,8 @@ def load_open_position_state() -> dict[str, Any] | None:
     except FileNotFoundError:
         return None
     if (not isinstance(state, dict) or state.get("status") not in {"open", "closed"}
-            or not state.get("symbol") or not state.get("signal_date")):
+            or not state.get("symbol") or not state.get("signal_date")
+            or (state["status"] == "open" and (not state.get("qty") or not state.get("entry_fill_price")))):
         raise ValueError("Invalid paper position state. Reconcile before trading.")
     return state
 

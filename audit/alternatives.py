@@ -12,7 +12,7 @@ import pandas as pd
 
 from daytrading.config import CONFIG, WATCHLIST
 from daytrading.indicators import add_indicators
-from audit.policy_study import session_windows
+from audit.policy_study import adjust_raw_window, session_windows
 from daytrading.strategy import (
     calculate_position_size, calculate_stop_and_target, evaluate_long_setup, is_entry_window,
 )
@@ -178,12 +178,8 @@ def simulate(raw, calendar, start, end, *, raw_prices):
         if window is None:
             days.append({"date": str(day), "status": "missing_session_or_warmup"})
             continue
-        # Convert pre-split warmup bars only after the split is effective.
-        split = date(2024, 6, 10)
-        if raw_prices and window.timestamp.min().date() < split <= day:
-            mask = window.symbol.eq("NVDA") & window.timestamp.dt.date.lt(split)
-            window.loc[mask, ["open", "high", "low", "close"]] /= 10
-            window.loc[mask, "volume"] *= 10
+        if raw_prices:
+            window = adjust_raw_window(window, day)
         days.append(compare_day(add_indicators(window), day, close))
     return days
 

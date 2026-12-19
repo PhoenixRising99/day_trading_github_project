@@ -25,8 +25,10 @@ def _et(value):
     return ts.tz_localize(ET) if ts.tzinfo is None else ts.tz_convert(ET)
 
 
-def session_windows(raw, calendar, *, start, end):
-    """Yield each date and its preceding four sessions, or a missing window."""
+def session_windows(raw, calendar, *, start, end, length=5):
+    """Yield a complete trailing window ending on each date, or a missing window."""
+    if length < 1:
+        raise ValueError("Expected a positive session count.")
     if len(calendar) != len({r["date"] for r in calendar}):
         raise ValueError("Duplicate exchange dates.")
     raw = raw.loc[raw["symbol"].isin(WATCHLIST), COLS].copy()
@@ -48,11 +50,33 @@ def session_windows(raw, calendar, *, start, end):
                 or not data["low"].le(data[["open", "close"]].min(axis=1)).all()
                 or not data["high"].ge(data[["open", "close"]].max(axis=1)).all()):
             data = None
-        history = (history + [data])[-5:]
+        history = (history + [data])[-length:]
         if day < start:
             continue
-        complete = len(history) == 5 and all(frame is not None for frame in history)
+        complete = len(history) == length and all(frame is not None for frame in history)
         yield day, closing, pd.concat(history, ignore_index=True) if complete else None
+
+
+# Alpaca forward-split announcements for the fixed watchlist, November 2019
+# through December 18, 2026. The forward runner requests split-adjusted bars.
+SPLITS = (("AAPL", date(2020, 8, 31), 4), ("NVDA", date(2021, 7, 20), 4),
+          ("AMZN", date(2022, 6, 6), 20), ("GOOGL", date(2022, 7, 18), 20),
+          ("NVDA", date(2024, 6, 10), 10))
+
+
+def adjust_raw_window(window, day):
+    """Convert earlier sessions to the share basis available on the decision date."""
+    first = window.timestamp.min().date()
+    crossings = [(name, ex, ratio) for name, ex, ratio in SPLITS if first < ex <= day]
+    if not crossings:
+        return window
+    prices = ["open", "high", "low", "close"]
+    frame = window.astype({col: float for col in prices})
+    for name, ex, ratio in crossings:
+        mask = frame.symbol.eq(name) & frame.timestamp.dt.date.lt(ex)
+        frame.loc[mask, prices] /= ratio
+        frame.loc[mask, "volume"] *= ratio
+    return frame
 
 
 def study(raw, calendar, *, start, end, costs=(0, 2, 5)):

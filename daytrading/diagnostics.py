@@ -163,6 +163,11 @@ def write_event(kind: str, result: dict[str, Any], *,
         "stop_status": result.get("protective_stop_status"),
         "exit_order_status": result.get("order_status"),
     }
+    comparison = result.get("exit_comparison")
+    if kind == "monitor" and record["outcome"] == "no_exit_condition_met" and comparison:
+        record["exit_comparison"] = {
+            k: _simple(comparison.get(k)) for k in ("close", "vwap", "first_vwap_loss")
+        }
     previous = last_event(kind, directory=directory, now=now) if kind == "monitor" else None
     if (kind == "monitor" and previous and previous.get("state_open_after")
             and previous.get("state_signal_date") == record["state_signal_date"]

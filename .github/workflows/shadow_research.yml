@@ -40,6 +40,12 @@ jobs:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
         run: python -m audit.entry_coverage --exchange-calendar --output audit_outputs/entry_coverage.json
+      - name: Compare intraday strategies on the fixed forward window
+        if: always() && !cancelled()
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: python -m audit.strategy_trial --forward
       - name: Upload comparative results
         if: always()
         uses: actions/upload-artifact@v4

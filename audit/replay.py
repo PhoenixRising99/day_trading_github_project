@@ -302,6 +302,7 @@ def evaluate(ledger: pd.DataFrame, client, feed, calendar=None) -> tuple[list[di
             close = calendar[key["date"]] if calendar is not None else None
             bars = fetch_session_bars(client, key["symbol"], date.fromisoformat(key["date"]), feed, calendar)
             baseline = replay_trade(row, bars, vwap_bars=2, ema_bars=1, close=close)
+            vwap1 = replay_trade(row, bars, vwap_bars=1, ema_bars=1, close=close)
             vwap3 = replay_trade(row, bars, vwap_bars=3, ema_bars=1, close=close)
             ema2 = replay_trade(row, bars, vwap_bars=2, ema_bars=2, close=close)
             filled = row.get("exit_order_filled_at")
@@ -313,11 +314,13 @@ def evaluate(ledger: pd.DataFrame, client, feed, calendar=None) -> tuple[list[di
                 "actual_reason": str(row["exit_reason"]),
                 "actual_pnl": round(float(row["realized_pnl"]), 6),
                 "baseline": baseline,
+                "vwap1": vwap1,
                 "vwap3": vwap3,
                 "ema2": ema2,
                 "baseline_reason_matches": baseline["reason"] == (
                     "stop_loss" if row["exit_reason"] == "stop_loss_broker" else row["exit_reason"]),
                 "baseline_exit_timing_difference_minutes": time_diff,
+                "vwap1_delta": round(vwap1["modeled_pnl"] - baseline["modeled_pnl"], 6),
                 "vwap3_delta": round(vwap3["modeled_pnl"] - baseline["modeled_pnl"], 6),
                 "ema2_delta": round(ema2["modeled_pnl"] - baseline["modeled_pnl"], 6),
             })
@@ -335,7 +338,8 @@ def summarize_replay(results: list[dict], errors: list[dict]) -> dict:
     # Show the trade-by-trade distribution so a single winner cannot
     # masquerade as a robust strategy improvement.
     variations = {}
-    for name, field in (("three_bar_vwap", "vwap3_delta"),
+    for name, field in (("one_bar_vwap", "vwap1_delta"),
+                        ("three_bar_vwap", "vwap3_delta"),
                         ("two_bar_ema", "ema2_delta")):
         changed = [r for r in results if abs(r[field]) > 0.000001]
         variations[name] = {
@@ -372,8 +376,10 @@ def summarize_replay(results: list[dict], errors: list[dict]) -> dict:
         "baseline_reason_matches": len(matches),
         "baseline_reason_and_15min_matches": len(matched_15),
         "baseline_modeled_pnl": round(sum(r["baseline"]["modeled_pnl"] for r in results), 6),
+        "vwap1_modeled_pnl": round(sum(r["vwap1"]["modeled_pnl"] for r in results), 6),
         "vwap3_modeled_pnl": round(sum(r["vwap3"]["modeled_pnl"] for r in results), 6),
         "ema2_modeled_pnl": round(sum(r["ema2"]["modeled_pnl"] for r in results), 6),
+        "vwap1_vs_baseline_delta": round(sum(r["vwap1_delta"] for r in results), 6),
         "vwap3_vs_baseline_delta": round(sum(r["vwap3_delta"] for r in results), 6),
         "ema2_vs_baseline_delta": round(sum(r["ema2_delta"] for r in results), 6),
         "baseline_fidelity_rate": round(len(matched_15) / len(results), 4) if results else None,

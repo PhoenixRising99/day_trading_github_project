@@ -131,6 +131,19 @@ def _bar_exit(latest, state: dict) -> str | None:
     return reason if exit_now else None
 
 
+def _exit_comparison(latest, state, *, stale):
+    """Observe the one-close exit only on cycles where the paper trader holds."""
+    if stale or latest is None:
+        return None
+    opened = pd.Timestamp(state.get("entry_filled_at") or state["opened_at_et"])
+    if pd.Timestamp(latest["timestamp"]) + _interval_timedelta() <= opened:
+        return None
+    close, vwap = _safe_float(latest.get("close")), _safe_float(latest.get("vwap"))
+    if not (0 < close < float("inf") and 0 < vwap < float("inf")):
+        return None
+    return {"close": close, "vwap": vwap, "first_vwap_loss": close < vwap}
+
+
 def _market_cutoff_et(broker: AlpacaPaperBroker, now_et: pd.Timestamp) -> pd.Timestamp | None:
     """
     Use Alpaca's market clock rather than a hard-coded 15:55 cutoff.
@@ -664,6 +677,7 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
                 "evaluated_bar": str(latest["timestamp"]) if latest is not None else None,
                 "expected_bar": str(_expected_completed_timestamp(now_et)),
                 "last_close": float(latest["close"]) if latest is not None else None,
+                "exit_comparison": _exit_comparison(latest, state, stale=data_stale),
                 "stop_loss": stop_loss,
                 "take_profit": take_profit,
                 "protective_stop_status": protective.get("status"),

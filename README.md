@@ -4,6 +4,15 @@ This repository runs a **paper-only** implementation of the frozen V9/V10/V11
 morning VWAP-hold strategy. Alpaca paper trading is the canonical forward-test
 execution record.
 
+## December 19 strategy review
+
+The [745-session study and forward trial](audit/reports/2026-12-19-strategy-trial.md)
+compare six alternatives with the current entry and exit rules. The primary
+alternative exits on the first completed close below VWAP. The monitor logs
+disagreements, the weekday research job scores the first 60 exchange sessions
+from December 21, 2026, and the weekly replay compares exits on recorded
+paper entries. Only the original strategy controls paper orders.
+
 ## December 19 system audit
 
 See the [system audit and 243-session policy comparison](audit/reports/2026-12-19-system-audit.md).

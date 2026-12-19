@@ -15,7 +15,7 @@ the audit **does not submit orders, cancel orders, or edit trading parameters**.
 - A partially held bar contributes its close and momentum only. Pre-fill extremes are ignored.
 - Time exits use the exchange close minus five minutes. Other exits check the
   protective stop, target, two closes below VWAP and one EMA9<EMA20 failure.
-- Exploratory alternatives: **three** consecutive closes below VWAP; or **two**
+- Exploratory alternatives: **one** or **three** closes below VWAP, or **two**
   consecutive EMA9<EMA20 failures. The other rules stay unchanged.
 - Next-bar-open modeled exits after a completed signal, with a **hypothetical
   5 bps exit cost** (not a measured execution cost). Stops assume conservative
@@ -121,3 +121,26 @@ All policies exclude a session when the panel or warmup is incomplete.
 The output in `audit_outputs/chronological.json` contains the simulated
 trades, no-signal sessions, excluded dates and period summaries. The command
 does not download data or place orders.
+
+## Intraday strategy trial
+
+See the [745-session study and forward protocol](reports/2026-12-19-strategy-trial.md).
+Use the regular-session CSV and calendar format above with **raw** prices,
+four warmup sessions, and one copy of each bar. The offline run handles
+the NVDA split across the relevant 2024 warmup. Check for additional splits
+before using the offline raw-price mode outside the study dates.
+
+    python -m audit.strategy_trial --directory /path/to/bars --start 2024-01-02 --end 2026-12-18
+
+The read-only weekday workflow runs the following command with the existing
+Alpaca market-data and calendar credentials.
+
+    python -m audit.strategy_trial --forward
+
+The first 60 completed exchange dates from December 21, 2026 are fixed.
+The summary compares two versus one close below VWAP using the same entries.
+The full artifact in `audit_outputs/strategy_trial.json` scores all six
+alternatives and reports the separate signal observations from the paper
+monitor. A missing observation is never counted as agreement. The weekly
+ledger replay adds `vwap1` beside the original exit and the two other exit
+variants. The strategy trial has no submission switches or promotion path.

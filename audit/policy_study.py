@@ -11,6 +11,7 @@ import json
 from datetime import date
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from audit.shadow import ET, run_session, summarize
@@ -24,13 +25,14 @@ def _et(value):
     return ts.tz_localize(ET) if ts.tzinfo is None else ts.tz_convert(ET)
 
 
-def study(raw, calendar, *, start, end, costs=(0, 2, 5)):
-    """Exclude incomplete sessions and warmups equally for every policy."""
+def session_windows(raw, calendar, *, start, end):
+    """Yield each date and its preceding four sessions, or a missing window."""
+    if len(calendar) != len({r["date"] for r in calendar}):
+        raise ValueError("Duplicate exchange dates.")
     raw = raw.loc[raw["symbol"].isin(WATCHLIST), COLS].copy()
     raw["timestamp"] = pd.to_datetime(raw.timestamp, utc=True).dt.tz_convert(ET)
     by_day = dict(tuple(raw.groupby(raw.timestamp.dt.date)))
     history = []
-    results = {bps: [] for bps in costs}
     for session in sorted(calendar, key=lambda r: r["date"]):
         day = date.fromisoformat(session["date"])
         if day > end:
@@ -41,16 +43,27 @@ def study(raw, calendar, *, start, end, costs=(0, 2, 5)):
         data = by_day.get(day)
         if (data is None or len(data) != len(expected)
                 or len(expected.difference(pd.MultiIndex.from_frame(data[["timestamp", "symbol"]])))
-                or not data[COLS[2:]].gt(0).all().all()):
+                or not np.isfinite(data[COLS[2:]]).all().all()
+                or not data[COLS[2:]].gt(0).all().all()
+                or not data["low"].le(data[["open", "close"]].min(axis=1)).all()
+                or not data["high"].ge(data[["open", "close"]].max(axis=1)).all()):
             data = None
         history = (history + [data])[-5:]
         if day < start:
             continue
-        if len(history) != 5 or any(frame is None for frame in history):
+        complete = len(history) == 5 and all(frame is not None for frame in history)
+        yield day, closing, pd.concat(history, ignore_index=True) if complete else None
+
+
+def study(raw, calendar, *, start, end, costs=(0, 2, 5)):
+    """Exclude incomplete sessions and warmups equally for every policy."""
+    results = {bps: [] for bps in costs}
+    for day, closing, window in session_windows(raw, calendar, start=start, end=end):
+        if window is None:
             for days in results.values():
                 days.append({"date": str(day), "status": "missing_session_or_warmup", "policies": {}})
             continue
-        frame = add_indicators(pd.concat(history, ignore_index=True))
+        frame = add_indicators(window)
         for bps, days in results.items():
             days.append(run_session(frame, day, closing, cost_bps=bps))
     return results

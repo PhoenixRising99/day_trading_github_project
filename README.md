@@ -4,6 +4,16 @@ This repository runs a **paper-only** implementation of the frozen V9/V10/V11
 morning VWAP-hold strategy. Alpaca paper trading is the canonical forward-test
 execution record.
 
+## December 19 system audit
+
+See the [system audit and 243-session policy comparison](audit/reports/2026-12-19-system-audit.md).
+The paper allocation, one-position and one-trade limits, watchlist and
+signal thresholds remain unchanged. Orders now request at most $24 by
+notional value. Protective and closing orders use actual fractional fills
+through nine decimal places. A broker-confirmed exit is required before
+recording a completed trade. The new checks also report monitoring gaps
+when the next cycle closes a position.
+
 ## Safety boundary
 
 - Alpaca is always initialized with `paper=True`.
@@ -13,7 +23,7 @@ execution record.
   20% position cap (currently $24).
 - Maximum one strategy trade per day.
 - Maximum one tracked open strategy position.
-- A broker-side fractional DAY stop order protects each filled position.
+- The trader requests a fractional DAY stop after each fill and verifies protection during monitoring.
 - Software logic still handles take-profit, VWAP/EMA exits, and end-of-day exits.
 - Broker state is reconciled on every trading-session cycle.
 
@@ -67,7 +77,7 @@ failed push.
 
 ### `alpaca_paper_strategy_entry_job.py`
 
-- Verifies candidate and SPY context timestamps are aligned.
+- Verifies that the full watchlist and SPY context have complete, aligned current-session bars.
 - Retries temporarily stale yfinance snapshots.
 - Checks repository state **and Alpaca order history** to enforce one trade/day.
 - Waits for the entry market order result.
@@ -153,7 +163,7 @@ setup scores, passed/failed criteria, candidate alignment and explicit reasons
 for no signal, blocked orders and unfilled orders. Every monitor cycle records
 its action, protective-stop status and available candle/exit timestamps.
 
-After the next completed trade, the canonical exit ledger additionally includes
+For recent trades, the canonical exit ledger additionally includes
 `setup_score`, `setup_max_score`, `entry_features_json`,
 `entry_alignment_json` and execution timestamps. **Older trades are not
 backfilled or misclassified as having zero scores.**
@@ -201,7 +211,7 @@ separate, larger and non-overlapping validation sample.
   errors a bounded number of times. An unavailable or potentially truncated
   order query raises an error; only a confirmed 404 on a client-order lookup
   means not found. Order submissions are not blindly retried.
-- A failed cycle is reported and the next scheduled cycle attempts normal
+- A failed cycle is reported and the next cycle attempts normal
   reconciliation. Transient publication failure retains the runner's local
   committed state and disables new entries; the monitor continues reconciling
   known positions. Publication retries use 5/15/30-second backoff. Conflicting

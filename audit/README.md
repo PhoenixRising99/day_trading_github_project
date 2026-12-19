@@ -12,9 +12,9 @@ the audit **does not submit orders, cancel orders, or edit trading parameters**.
 - Historical warmup: 14 calendar days of regular-hours bars for EMA indicators.
 - Historical entries: fixed to the recorded Alpaca entry fill price and timestamp.
 - Effective stop and target: preserve original distances around actual entry fill.
-- Entry bar excluded from exit simulation to avoid applying pre-fill price extremes.
-- Original model: protective stop, target, two consecutive closes below VWAP,
-  one EMA9<EMA20 failure, then end-of-day.
+- A partially held bar contributes its close and momentum only. Pre-fill extremes are ignored.
+- Time exits use the exchange close minus five minutes. Other exits check the
+  protective stop, target, two closes below VWAP and one EMA9<EMA20 failure.
 - Exploratory alternatives: **three** consecutive closes below VWAP; or **two**
   consecutive EMA9<EMA20 failures. The other rules stay unchanged.
 - Next-bar-open modeled exits after a completed signal, with a **hypothetical
@@ -99,3 +99,25 @@ rather than retroactively imputing values. The SIP replay additionally
 reports reason/timing mismatches, paired wins/losses on variant outcomes, and
 evaluated-candle-to-fill differences without labeling those differences
 pure slippage. **These diagnostics do not authorize strategy tuning.**
+
+
+## Chronological entry-policy comparison
+
+The [December 19 audit](reports/2026-12-19-system-audit.md) describes the
+fixed comparison and the difference between paper fills and modeled results.
+Use a local directory containing the Alpaca calendar array in `calendar.json`
+with `date`, `open`, and `close` fields. Put regular-session, headerless
+five-minute CSV exports in the same directory. Column order is timestamp
+(UTC or offset-aware), symbol, open, high, low, close, volume. Include at
+least four completed exchange sessions before the first session tested.
+The directory must contain only the intended CSV files. Do not commit
+market-data exports or account credentials.
+
+    python -m audit.policy_study --directory /path/to/bars --start 2026-01-02 --end 2026-12-18 --split 2026-07-30
+
+The command reports independent scenarios of 0, 2 and 5 basis points per
+side. The control and three challenger policies share the same market data.
+All policies exclude a session when the panel or warmup is incomplete.
+The output in `audit_outputs/chronological.json` contains the simulated
+trades, no-signal sessions, excluded dates and period summaries. The command
+does not download data or place orders.

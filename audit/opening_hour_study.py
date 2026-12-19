@@ -53,6 +53,33 @@ def daily_returns(complete):
     return np.asarray(rows, dtype=float).reshape(-1, 3)
 
 
+def price_diagnostic(raw, calendar, days):
+    """After selection, measure gross stock and market moves over the same clock interval."""
+    closes = {r["date"]: pd.Timestamp(r["close"]) for r in calendar}
+    signals = [d for d in days if RECOVERY in d.get("selected", {})]
+    if not signals:
+        return None
+    # Both prices come from one regular session, so splits cannot cross the interval.
+    times = pd.to_datetime(raw.timestamp, utc=True).dt.tz_convert("America/New_York")
+    mask = times.dt.strftime("%Y-%m-%d").isin({d["date"] for d in signals})
+    prices = raw.loc[mask, ["symbol", "open"]].copy()
+    prices["time"] = times[mask]
+    prices = prices.set_index(["time", "symbol"])["open"]
+    observations = []
+    for d in signals:
+        start = pd.Timestamp(d["scenarios"]["standard"][RECOVERY]["entry_at"])
+        end = closes[d["date"]]
+        if end.tzinfo is None:
+            end = end.tz_localize("America/New_York")
+        end -= pd.Timedelta(minutes=5)
+        observations.append([10000 * (prices.at[end, s] / prices.at[start, s] - 1)
+                             for s in (d["selected"][RECOVERY], "SPY")])
+    stock, spy = np.asarray(observations).T
+    return {"signals": len(signals), "stock_beats_spy": int((stock > spy).sum()),
+            "mean_stock_bp": round(float(stock.mean()), 4), "mean_spy_bp": round(float(spy.mean()), 4),
+            "mean_difference_bp": round(float((stock - spy).mean()), 4)}
+
+
 def concentration(complete):
     """Compare both legs after dropping the same winning date, without changing entries."""
     trades = [(d["date"], d["scenarios"]["standard"]) for d in complete
@@ -155,6 +182,11 @@ def main():
                      for p in paths], ignore_index=True)
     days = paired_days(raw, calendar, START, END)
     result = report(days)
+    # An exploratory price comparison only. It does not affect any trade or screening rule.
+    result["historical_check"]["price_diagnostic"] = price_diagnostic(
+        raw, calendar, [d for d in days if d["date"] < str(SPLIT)])
+    result["development"]["price_diagnostic"] = price_diagnostic(
+        raw, calendar, [d for d in days if d["date"] >= str(SPLIT)])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps({"summary": result, "sessions": days}, allow_nan=False) + "\n")
     for label in ("development", "historical_check"):

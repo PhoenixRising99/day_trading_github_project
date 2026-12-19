@@ -1,0 +1,81 @@
+name: Opening-hour historical check (market data only)
+on:
+  push:
+    branches: ["chatgpt/opening-hour-20261219"]
+    paths: [".github/workflows/opening_hour_check.yml"]
+permissions:
+  contents: read
+jobs:
+  historical:
+    if: github.event.before == 'bbb3c0ccae102a15b2b7158e9374a5bf6c421969'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Read exchange calendar and historical SIP bars
+        env:
+          ALPACA_PAPER: "true"
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: |
+          python -u - <<'PY'
+          from datetime import date
+          import json, os
+          from pathlib import Path
+          import pandas as pd
+          from alpaca.data.historical.stock import StockHistoricalDataClient
+          from alpaca.data.requests import StockBarsRequest
+          from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+          from audit.exchange_calendar import ET, completed_sessions
+          from audit.shadow_archive import COLS
+          from daytrading.config import WATCHLIST
+          closes = completed_sessions(date(2023, 12, 1), date(2026, 12, 18))
+          calendar = [{"date": d, "open": pd.Timestamp(d+" 09:30", tz=ET).isoformat(),
+                       "close": closes[d]} for d in sorted(closes)]
+          assert sum(d["date"] >= "2024-01-02" for d in calendar) == 745
+          Path("calendar.json").write_text(json.dumps(calendar))
+          client = StockHistoricalDataClient(os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"], raw_data=True)
+          columns = {"t": "timestamp", "o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"}
+          for i in range(0, len(calendar), 10):
+              batch = calendar[i:i+10]
+              req = StockBarsRequest(symbol_or_symbols=WATCHLIST, timeframe=TimeFrame(5, TimeFrameUnit.Minute),
+                                     start=pd.Timestamp(batch[0]["open"]).to_pydatetime(),
+                                     end=pd.Timestamp(batch[-1]["close"]).to_pydatetime(),
+                                     feed="sip", adjustment="raw")
+              data = client.get_stock_bars(req)
+              frame = pd.concat([pd.DataFrame(data[s]).rename(columns=columns).assign(symbol=s)[COLS]
+                                 for s in WATCHLIST], ignore_index=True)
+              ts = pd.to_datetime(frame.timestamp, utc=True).dt.tz_convert(ET)
+              boundary = pd.to_datetime(ts.dt.strftime("%Y-%m-%d").map(closes), utc=True)
+              mask = (ts >= ts.dt.normalize() + pd.Timedelta("9h30min")) & (ts < boundary)
+              frame.loc[mask].to_csv("bars.csv", header=False, index=False, mode="a")
+              if i % 100 == 0:
+                  print("Read through", batch[-1]["date"])
+          PY
+      - name: Compare simulated trades offline and print aggregate results
+        run: |
+          python -u - <<'PY'
+          import json
+          from pathlib import Path
+          import pandas as pd
+          from audit.opening_hour_study import END, SPLIT, COLS, paired_days, period, price_diagnostic
+          cal = json.loads(Path("calendar.json").read_text())
+          raw = pd.read_csv("bars.csv", names=COLS, header=None, float_precision="round_trip")
+          days = paired_days(raw, cal, SPLIT, END)
+          result = period(days, full=True)
+          result["price_diagnostic"] = price_diagnostic(raw, cal, days)
+          for y in ("2024", "2025", "2026"):
+              rows = [d for d in days if d["date"].startswith(y)]
+              print("YEAR"+y+"="+json.dumps(period(rows), allow_nan=False))
+          for rule, stats in result.pop("all_rules").items():
+              print("RULE_"+rule+"="+json.dumps(stats, allow_nan=False))
+          print("DEVELOPMENT="+json.dumps(result, allow_nan=False))
+          assert result["eligible"] == 745
+          PY

@@ -7,7 +7,8 @@ import pandas as pd
 
 from audit.opening_hour import (DOWN, GAP, RECOVERY, SCENARIOS, STOCKS, UP, VOLUME,
                                 choose, execute, metrics, study)
-from audit.opening_hour_study import concentration, daily_returns, intervals, paired_days, period, report
+from audit.opening_hour_study import (concentration, daily_returns, intervals, paired_days, period,
+                                      price_diagnostic, report)
 from audit.policy_study import SPLITS, adjust_raw_window
 from daytrading.config import CONFIG, WATCHLIST
 
@@ -103,6 +104,19 @@ class Simulation(unittest.TestCase):
         self.assertEqual(again["features"], result["features"])
         self.assertEqual(again["selected"], result["selected"])
         self.assertNotEqual(again["scenarios"]["standard"][RECOVERY]["entry_price"], fill["entry_price"])
+
+    def test_price_comparison_uses_the_same_clock_even_after_stopping_out(self):
+        frame = self.frame.copy()
+        aapl = frame.symbol.eq("AAPL") & frame.timestamp.dt.date.eq(self.day)
+        frame.loc[aapl & frame.timestamp.dt.hour.eq(11), "low"] = 90.
+        frame.loc[aapl & frame.timestamp.eq(frame.timestamp.max()), ["open", "high"]] = [99.99, 100.]
+        days = study(frame, self.calendar, self.day, self.day, raw_prices=True)
+        self.assertEqual(days[0]["scenarios"]["standard"][RECOVERY]["reason"], "protective_stop")
+        result = price_diagnostic(frame, self.calendar, days)
+        self.assertEqual(result["mean_stock_bp"], 100.)
+        self.assertEqual(result["mean_spy_bp"], 0.)
+        self.assertEqual(result["stock_beats_spy"], 1)
+        self.assertIsNone(price_diagnostic(frame, self.calendar, []))
 
     def test_bad_warmup_or_duplicate_excludes_both_portfolios(self):
         bad = self.frame.copy()

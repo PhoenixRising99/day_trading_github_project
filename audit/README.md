@@ -144,3 +144,27 @@ alternatives and reports the separate signal observations from the paper
 monitor. A missing observation is never counted as agreement. The weekly
 ledger replay adds `vwap1` beside the original exit and the two other exit
 variants. The strategy trial has no submission switches or promotion path.
+
+## Opening-hour entries
+
+The [study protocol](reports/2026-12-19-opening-hour-protocol.md) fixes a
+two-percentage-point overnight shortfall versus SPY before evaluating
+2020–2023. The development period starts in 2024. All entries in this
+study are simulations and have no path to submit orders.
+
+    python -m audit.opening_hour_study --directory /path/to/bars
+
+Use the calendar and headerless CSV format above. Supply December 17, 2019
+through December 18, 2026, including ten prior sessions for the first decision.
+Use raw five-minute SIP bars for the eight watchlist symbols, with historical
+FB labeled META. Exclude premarket, postmarket and the bar labeled at the
+exchange close. Provide one row per symbol per five-minute slot. Each
+window adjusts earlier observations only for splits already effective on
+the decision date. Do not supply already adjusted prices in this mode.
+
+The report in `audit_outputs/opening_hour.json` includes session-level
+selections, scenarios, the old strategy on the same eligible dates, the
+fixed checks and summary statistics. Missing data exclude the whole date
+and any affected warmups. The benchmark enters SPY only on signal dates.
+The old strategy uses its own entries and four prior sessions for indicators.
+Keep the inputs and detailed output local, since they include market data.

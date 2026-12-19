@@ -4,6 +4,14 @@ This repository runs a **paper-only** implementation of the frozen V9/V10/V11
 morning VWAP-hold strategy. Alpaca paper trading is the canonical forward-test
 execution record.
 
+## Opening-hour research
+
+The [historical comparison](audit/reports/2026-12-19-opening-hour-results.md)
+covers the overnight recovery rule and three other first-hour entries.
+The recovery rule failed two of four checks on separate history and
+stays out of the paper trader. See the [offline instructions](audit/README.md#opening-hour-entries)
+to reproduce the study.
+
 ## December 19 strategy review
 
 The [745-session study and forward trial](audit/reports/2026-12-19-strategy-trial.md)

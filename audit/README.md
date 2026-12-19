@@ -147,6 +147,8 @@ variants. The strategy trial has no submission switches or promotion path.
 
 ## Opening-hour entries
 
+The [results](reports/2026-12-19-opening-hour-results.md) cover both periods,
+including annual results, costs, exclusions and the matched SPY comparison.
 The [study protocol](reports/2026-12-19-opening-hour-protocol.md) fixes a
 two-percentage-point overnight shortfall versus SPY before evaluating
 2020–2023. The development period starts in 2024. All entries in this
@@ -167,4 +169,6 @@ selections, scenarios, the old strategy on the same eligible dates, the
 fixed checks and summary statistics. Missing data exclude the whole date
 and any affected warmups. The benchmark enters SPY only on signal dates.
 The old strategy uses its own entries and four prior sessions for indicators.
-Keep the inputs and detailed output local, since they include market data.
+The separate price comparison measures gross change to the planned closing
+time, even when a simulated stop closed a position earlier. It cannot trigger
+a trade. Keep the inputs and detailed output local, since they include market data.

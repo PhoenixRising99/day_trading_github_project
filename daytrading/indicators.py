@@ -167,6 +167,6 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
             & (df["spy_vwap_slope_3"] > 0)
         )
     else:
-        df["market_filter_ok"] = True
+        df["market_filter_ok"] = False  # Missing SPY must never qualify an entry.
 
     return df.drop(columns=["tpv", "cum_tpv", "cum_vol"])

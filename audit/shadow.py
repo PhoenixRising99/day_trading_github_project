@@ -14,6 +14,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 from audit.exchange_calendar import completed_sessions
@@ -34,11 +35,22 @@ POLICIES = {
 }
 
 
-def run_session(frame: pd.DataFrame, session_date: date, close: datetime) -> dict:
+def run_session(frame: pd.DataFrame, session_date: date, close: datetime, *,
+                cost_bps: float = 5.0) -> dict:
     """One independent simulated trade per policy, same bar data and friction."""
+    if not np.isfinite(cost_bps) or not 0 <= cost_bps < 10000:
+        raise ValueError("Invalid modeled cost.")
+    cost = cost_bps / 10000
     cutoff = pd.Timestamp(close).tz_convert(ET) - pd.Timedelta(minutes=5)
     session = frame[frame["timestamp"].dt.date.eq(session_date)].copy()
     session = session.sort_values(["timestamp", "symbol"])
+    if session.duplicated(["timestamp", "symbol"]).any():
+        return {"date": session_date.isoformat(), "status": "duplicate_bars", "policies": {}}
+    prices = session[["open", "high", "low", "close", "volume"]]
+    valid = (np.isfinite(prices).all(axis=1) & prices.gt(0).all(axis=1)
+             & prices["low"].le(prices[["open", "close"]].min(axis=1))
+             & prices["high"].ge(prices[["open", "close"]].max(axis=1)))
+    session = session.loc[valid]
     # Match actual scheduler: wall-clock scans at 10:15–10:55 ET see the
     # preceding 5-minute bar. The original strategy rejects 10:10 as outside
     # its candle-time entry window. Do not silently extend the control window.
@@ -51,7 +63,7 @@ def run_session(frame: pd.DataFrame, session_date: date, close: datetime) -> dic
     # Refuse to label incomplete data a no-signal day.
     required = pd.date_range(
         pd.Timestamp(datetime.combine(session_date, time(9, 30), ET)),
-        min(cutoff, stamps[-1] + pd.Timedelta(minutes=5)), freq="5min",
+        min(cutoff, stamps[-1]), freq="5min",
     )
     missing = []
     for ts in required:
@@ -85,15 +97,22 @@ def run_session(frame: pd.DataFrame, session_date: date, close: datetime) -> dic
             row, setup = candidates[0]
             symbol = str(row["symbol"])
             execution_time = ts + pd.Timedelta(minutes=5)
-            execution = rows[execution_time].loc[rows[execution_time]["symbol"].eq(symbol)].iloc[0]
-            # Signal bar is complete; next bar open plus 5 bps is the modeled
+            execution = rows.get(execution_time)
+            if execution is None or symbol not in set(execution["symbol"]):
+                return {"date": session_date.isoformat(), "status": "incomplete_entry_data",
+                        "symbol": symbol, "missing_bar": execution_time.isoformat(), "policies": {}}
+            execution = execution.loc[execution["symbol"].eq(symbol)].iloc[0]
+            # Signal bar is complete. The next open plus modeled costs sets the
             # entry, with the original preview stop/target distances preserved.
             preview = float(row["close"]) * (1 + CONFIG.slippage_pct)
             stop_preview, target_preview = calculate_stop_and_target(row, preview, CONFIG)
             qty = calculate_position_size(CONFIG.account_size, preview, stop_preview, CONFIG)
             if qty <= 0:
                 continue
-            entry = float(execution["open"]) * (1 + CONFIG.slippage_pct)
+            entry = float(execution["open"]) * (1 + cost)
+            # Match the paper order budget, including opening price movement.
+            notional = min(round(qty * preview, 2), CONFIG.account_size * CONFIG.max_position_size_pct)
+            qty = round(notional / entry, 9)
             stop = entry - (preview - stop_preview)
             target = entry + (target_preview - preview)
             selected = {"symbol": symbol, "setup_score": setup["score"],
@@ -125,6 +144,8 @@ def run_session(frame: pd.DataFrame, session_date: date, close: datetime) -> dic
                     "modeled_protective_stop", min(float(candle["open"]), selected["stop"]), ts
                 )
                 break
+            if ts + pd.Timedelta(minutes=5) == cutoff:
+                continue  # The cutoff takes priority over discretionary exits.
             if float(candle["high"]) >= selected["target"]:
                 reason = "take_profit"
             else:
@@ -141,7 +162,7 @@ def run_session(frame: pd.DataFrame, session_date: date, close: datetime) -> dic
                 break
         if exit_price is None:
             return {"date": session_date.isoformat(), "status": "incomplete_exit_data", "policies": {}}
-        exit_price *= 1 - CONFIG.slippage_pct
+        exit_price *= 1 - cost
         results[name] = {"status": "simulated_trade", **selected,
                          "exit_reason": reason, "exit_at": exit_time.isoformat(),
                          "exit_price": round(exit_price, 5),
@@ -150,20 +171,48 @@ def run_session(frame: pd.DataFrame, session_date: date, close: datetime) -> dic
     return {"date": session_date.isoformat(), "status": "complete", "policies": results}
 
 
-def summarize(days: list[dict]) -> dict:
+def summarize(days: list[dict], *, cost_bps=5, source="retrospective yfinance") -> dict:
     complete = [d for d in days if d["status"] == "complete"]
     summaries = {}
     for name in POLICIES:
         trades = [d["policies"][name] for d in complete]
         summaries[name] = {
             "simulated_trades": sum(t["status"] == "simulated_trade" for t in trades),
+            "wins": sum(t["modeled_pnl"] > 0 for t in trades),
+            "losses": sum(t["modeled_pnl"] < 0 for t in trades),
             "no_signal_days": sum(t["status"] == "no_signal" for t in trades),
             "modeled_pnl": round(sum(t["modeled_pnl"] for t in trades), 6),
         }
     return {"complete_sessions": len(complete), "incomplete_sessions": len(days)-len(complete),
-            "policies": summaries, "model": "retrospective yfinance five-minute bars; "
-            "5 bps each way; fixed one trade per policy per day; no orders",
+            "policies": summaries, "model": f"{source} five-minute bars, "
+            f"{cost_bps} bps each way, up to one trade per policy per day, no orders",
             "strategy_selection_authorized": False}
+
+
+def attach_observed_entries(days, events):
+    """Explain divergence without treating retrospective fills as executions."""
+    actual = {}
+    for event in events:
+        if event.get("kind") == "entry" and event.get("outcome") == "entry_filled":
+            signal = event.get("selected_signal") or {}
+            actual[event["timestamp_et"][:10]] = (signal.get("symbol"), signal.get("data_timestamp"))
+    matching = 0
+    comparable = 0
+    for day in days:
+        date_key = day["date"]
+        if date_key not in actual:
+            continue
+        symbol, signal_bar = actual[date_key]
+        control = day.get("policies", {}).get("A_control")
+        match = None
+        if control and symbol and signal_bar:
+            comparable += 1
+            match = bool(control.get("symbol") == symbol
+                         and pd.Timestamp(control.get("signal_bar")) == pd.Timestamp(signal_bar))
+            matching += int(match)
+        day["observed_entry"] = {"symbol": symbol, "signal_bar": signal_bar, "control_matches": match}
+    return {"observed": sum("observed_entry" in d for d in days), "comparable": comparable,
+            "same_symbol_and_bar": matching}
 
 
 def main():
@@ -228,7 +277,9 @@ def main():
                 sum(d["status"] == "complete" for d in days)
                 - recovery["original_complete_sessions"]
             )
-    report = {"summary": summarize(days), "sessions": days, "snapshot_recovery": recovery}
+    from audit.entry_coverage import load_events
+    agreement = attach_observed_entries(days, load_events())
+    report = {"summary": summarize(days), "entry_agreement": agreement, "sessions": days, "snapshot_recovery": recovery}
     print("SHADOW_SNAPSHOT_RECOVERY=" + json.dumps(recovery), flush=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")

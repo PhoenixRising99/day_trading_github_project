@@ -1,15 +1,16 @@
+"""Durable state shared by the serialized paper jobs."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 STATE_FILENAME = "alpaca_open_position_state.json"
 
 
 def _state_dir() -> Path:
-    # This file lives at daytrading/position_state.py, so the repo root is
-    # two levels up (daytrading/ -> repo root).
     path = Path(__file__).resolve().parent.parent / "data" / "logs" / "broker"
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -20,31 +21,36 @@ def state_path() -> Path:
 
 
 def load_open_position_state() -> dict[str, Any] | None:
-    """
-    Read the current Alpaca paper position-tracking state, if any.
-
-    This file is the link between the entry job and the position monitor,
-    since they run as separate scheduled jobs (possibly hours apart) and
-    each run gets a fresh checkout of the repo. It is committed back to the
-    repository by both workflows so the next run -- on either workflow --
-    sees the latest state.
-    """
-    path = state_path()
-    if not path.exists():
-        return None
+    """Only an absent file is uninitialized. Corruption must block new entries."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        state = json.loads(state_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return None
+    if (not isinstance(state, dict) or state.get("status") not in {"open", "closed"}
+            or not state.get("symbol") or not state.get("signal_date")):
+        raise ValueError("Invalid paper position state. Reconcile before trading.")
+    return state
 
 
-def save_open_position_state(state: dict[str, Any]) -> Path:
-    path = state_path()
-    path.write_text(json.dumps(state, indent=2, default=str), encoding="utf-8")
+def atomic_write(path: Path, content: str) -> Path:
+    """Keep the previous file intact if a write fails or the runner is stopped."""
+    with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
+                            delete=False, newline="") as out:
+        tmp = Path(out.name)
+        try:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+            out.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
     return path
 
 
+def save_open_position_state(state: dict[str, Any]) -> Path:
+    return atomic_write(state_path(), json.dumps(state, indent=2, default=str, allow_nan=False))
+
+
 def clear_open_position_state() -> None:
-    path = state_path()
-    if path.exists():
-        path.unlink()
+    state_path().unlink(missing_ok=True)

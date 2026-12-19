@@ -26,7 +26,7 @@ def is_regular_market_time(ts: pd.Timestamp) -> bool:
 
 def is_entry_window(ts: pd.Timestamp) -> bool:
     """Frozen V9/V10/V11 entry window: 10:15 AM to 10:59 AM ET."""
-    t = ts.time()
+    t = ts.time().replace(second=0, microsecond=0)
     return dtime(ENTRY_START_HOUR, ENTRY_START_MINUTE) <= t <= dtime(
         ENTRY_END_HOUR, ENTRY_END_MINUTE
     )
@@ -38,7 +38,7 @@ def is_entry_window_now(timezone: str = CONFIG.timezone) -> bool:
 
 
 def _missing_required(row: pd.Series, columns: list[str]) -> bool:
-    return any(pd.isna(row.get(c)) for c in columns)
+    return any(pd.isna(row.get(c)) or not np.isfinite(row.get(c)) for c in columns)
 
 
 def evaluate_long_setup(
@@ -52,6 +52,7 @@ def evaluate_long_setup(
     It is research/paper-observation only.
     """
     required_columns = [
+        "close",
         "vwap",
         "ema_9",
         "ema_20",
@@ -68,7 +69,7 @@ def evaluate_long_setup(
         "vwap_slope_3",
     ]
 
-    if _missing_required(row, required_columns):
+    if _missing_required(row, required_columns) or row["close"] <= 0 or row["atr_14"] <= 0:
         return {
             "raw_signal": False,
             "score": 0,

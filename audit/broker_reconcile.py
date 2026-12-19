@@ -11,20 +11,11 @@ from typing import Any
 
 from daytrading.broker import AlpacaPaperBroker
 from daytrading.position_state import load_open_position_state
-
-TERMINAL = {"filled", "canceled", "cancelled", "expired", "rejected", "replaced", "stopped"}
-
+from daytrading.broker.validation import TERMINAL, quantity, valid_stop
 
 def reconcile(broker: AlpacaPaperBroker, state: dict[str, Any]) -> dict:
     positions = broker.open_positions()
-    # Direct get_orders: failures must not be silently converted into "no orders".
-    from alpaca.trading.enums import QueryOrderStatus
-    from alpaca.trading.requests import GetOrdersRequest
-
-    orders = broker.client().get_orders(
-        filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=100)
-    )
-    open_orders = [broker._order_snapshot(order) for order in orders]
+    open_orders = broker.open_orders()
     tracked_symbol = str(state.get("symbol", "")).upper()
     tracked_open = state.get("status") == "open"
     matching = next((p for p in positions
@@ -44,18 +35,33 @@ def reconcile(broker: AlpacaPaperBroker, state: dict[str, Any]) -> dict:
 
     stop_status = str((stop or {}).get("status", "")).lower()
     concerns = []
+    if not state:
+        concerns.append("missing_strategy_state")
+    if not tracked_open and positions:
+        # Even an unrelated holding prevents new strategy orders.
+        concerns.append("broker_positions_while_strategy_flat")
     if tracked_open and not matching:
         concerns.append("tracked_open_but_broker_position_missing")
     if not tracked_open and strategy_orders:
         concerns.append("strategy_orders_resting_while_local_state_closed")
     if tracked_open and matching:
         try:
-            q_broker = float(matching.get("qty") or 0)
-            q_tracked = float(state.get("qty") or 0)
-            if abs(q_broker - q_tracked) > 0.000001:
+            q_broker = quantity(matching.get("qty"))
+            q_tracked = quantity(state.get("qty"))
+            if q_broker != q_tracked:
                 concerns.append("tracked_vs_broker_quantity_mismatch")
         except (TypeError, ValueError):
             concerns.append("quantity_comparison_not_possible")
+    if tracked_open and stop_id:
+        if not valid_stop(stop or {}, state, state.get("qty")):
+            concerns.append("protective_stop_inactive_or_mismatched")
+        if not any(o.get("id") == stop_id for o in open_orders):
+            concerns.append("tracked_stop_missing_from_open_orders")
+    if tracked_open and any(o.get("id") != stop_id for o in strategy_orders):
+        concerns.append("unexpected_open_strategy_order")
+    if tracked_open and any(o.get("symbol") == tracked_symbol and o.get("id") != stop_id
+                            for o in open_orders):
+        concerns.append("other_order_on_tracked_symbol")
     if stop_id and not stop_status:
         concerns.append("protective_stop_final_status_unverified")
     if not tracked_open and stop_status and stop_status not in TERMINAL:

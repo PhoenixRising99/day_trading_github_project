@@ -84,24 +84,38 @@ def download_snapshots(session_dates, destination: Path):
     than interpreted as proof of absence.
     """
     repo = os.environ["GITHUB_REPOSITORY"]
-    endpoint = f"repos/{repo}/actions/workflows/alpaca_paper_trading_session.yml/runs"
-    ids = []
+    endpoint = f"repos/{repo}/actions/artifacts"
+    # The old newest-first cap counted afternoon and recovery jobs against
+    # the same budget as the morning sessions containing all eight symbols.
+    # Prefer one large main-branch session per day, then additional runs.
+    candidates = []
     errors = []
-    for day in sorted(set(session_dates), reverse=True):
+    wanted = {d.isoformat() for d in session_dates}
+    for page in range(1, 5) if wanted else ():
         try:
-            payload = subprocess.check_output(
-                ["gh", "api", "--method", "GET", endpoint,
-                 "-f", "branch=main", "-f", "status=completed",
-                 "-f", "created=" + day.isoformat(), "-F", "per_page=100"], text=True,
-            )
-            for run in json.loads(payload)["workflow_runs"]:
-                if run.get("head_branch") == "main" and run.get("status") == "completed":
-                    if run["id"] not in ids:
-                        ids.append(run["id"])
-        except (subprocess.CalledProcessError, KeyError, ValueError):
-            errors.append({"date": day.isoformat(), "reason": "run_listing_failed"})
-        if len(ids) >= MAX_RUNS:
+            payload = json.loads(subprocess.check_output(
+                ["gh", "api", f"{endpoint}?per_page=100&page={page}"], text=True, timeout=30))
+            artifacts = payload["artifacts"]
+            for item in artifacts:
+                run = item.get("workflow_run") or {}
+                day = item["created_at"][:10]
+                if (day in wanted and not item.get("expired") and run.get("head_branch") == "main"
+                        and re.fullmatch(r"alpaca-paper-trading-session-\d+-\d+", item["name"])
+                        and item["name"].split("-")[-2] == str(run.get("id"))):
+                    candidates.append((day, item["size_in_bytes"], run["id"]))
+            if len(artifacts) < 100 or artifacts[-1]["created_at"][:10] < min(wanted):
+                break
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, KeyError, ValueError):
+            errors.append({"page": page, "reason": "artifact_listing_failed"})
             break
+    ids, extra, seen = [], [], set()
+    for day, size, run_id in sorted(candidates, reverse=True):
+        if day not in seen:
+            ids.append(run_id)
+            seen.add(day)
+        else:
+            extra.append((size, run_id))
+    ids = list(dict.fromkeys(ids + [r for _, r in sorted(extra, reverse=True)]))
     for run_id in ids[:MAX_RUNS]:
         directory = destination / str(run_id)
         directory.mkdir(parents=True, exist_ok=True)

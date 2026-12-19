@@ -165,7 +165,7 @@ def send_discord_message(message: str) -> None:
             if resp.status >= 300:
                 print(f"Discord webhook returned status {resp.status}", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001
-        print(f"Failed to send Discord alert: {exc}", file=sys.stderr)
+        print(f"Failed to send Discord alert: {type(exc).__name__}", file=sys.stderr)
 
 
 def send_entry_alert(active_signals: pd.DataFrame, journal_rows_added: int) -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Iterable
 
+import numpy as np
 import pandas as pd
 import yfinance as yf
 
@@ -21,8 +22,7 @@ def _flatten_yfinance_frame(raw: pd.DataFrame, symbol: str) -> pd.DataFrame:
         elif symbol in df.columns.get_level_values(-1):
             df = df.xs(symbol, axis=1, level=-1)
         else:
-            # Fall back to dropping the outer level if only one ticker came back.
-            df.columns = df.columns.get_level_values(-1)
+            raise ValueError(f"Missing requested ticker {symbol}.")
 
     df = df.rename(
         columns={
@@ -97,13 +97,14 @@ def fetch_intraday_data(
                 progress=False,
                 prepost=False,
                 threads=False,
+                timeout=8,
                 group_by="column",
             )
             frame = _flatten_yfinance_frame(raw, symbol)
             if not frame.empty:
                 frames.append(frame)
         except Exception as exc:  # noqa: BLE001 - keep batch scan alive for other symbols.
-            print(f"Failed to fetch {symbol}: {exc}")
+            print(f"Failed to fetch {symbol}: {type(exc).__name__}")
 
     if not frames:
         raise RuntimeError(
@@ -121,5 +122,15 @@ def fetch_intraday_data(
     else:
         out["timestamp"] = out["timestamp"].dt.tz_convert(timezone)
 
+    numeric = ["open", "high", "low", "close", "volume"]
+    out[numeric] = out[numeric].apply(pd.to_numeric, errors="coerce")
+    valid = (np.isfinite(out[numeric]).all(axis=1) & out["volume"].ge(0) & out["low"].gt(0)
+             & out["low"].le(out[["open", "close"]].min(axis=1))
+             & out["high"].ge(out[["open", "close"]].max(axis=1)))
+    out = out.loc[valid].drop_duplicates()
+    # Conflicting snapshots of one candle must not multiply the SPY merge.
+    out = out.drop_duplicates(["timestamp", "symbol"], keep=False)
+    if out.empty:
+        raise RuntimeError("No valid intraday candles.")
     out = out.sort_values(["timestamp", "symbol"]).reset_index(drop=True)
     return out

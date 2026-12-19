@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import pandas as pd
 
 from daytrading.broker import AlpacaPaperBroker
+from daytrading.broker.validation import TERMINAL, quantity
 from daytrading.config import CONFIG, STRATEGY_PARAMS, WATCHLIST
 from daytrading.diagnostics import compact_scan, selected_features, write_event
 from daytrading.paper import paper_scan
@@ -186,14 +188,16 @@ def _alignment_details(
     context into `market_filter_ok=False`.
     """
     # Annotate the original scan so the saved CSV contains alignment diagnostics.
-    parsed = _parse_scan_timestamps(scan).dt.floor("min")
+    parsed = _parse_scan_timestamps(scan)
     expected = expected_timestamp.floor("min")
 
     spy_mask = scan.get("symbol", pd.Series("", index=scan.index)).astype(str).eq("SPY")
     spy_timestamps = parsed[spy_mask].dropna()
     spy_timestamp = spy_timestamps.max() if not spy_timestamps.empty else pd.NaT
 
-    row_aligned = parsed.eq(expected)
+    row_aligned = parsed.eq(expected) & ~scan["symbol"].duplicated(keep=False)
+    if "input_complete" in scan:
+        row_aligned &= scan["input_complete"].fillna(False).astype(bool)
     aligned_symbols = sorted(
         scan.loc[row_aligned, "symbol"].astype(str).unique().tolist()
         if "symbol" in scan.columns
@@ -202,7 +206,7 @@ def _alignment_details(
     missing_symbols = sorted(set(str(symbol) for symbol in WATCHLIST) - set(aligned_symbols))
 
     market_context_aligned = bool(
-        not pd.isna(spy_timestamp) and spy_timestamp.floor("min") == expected
+        not pd.isna(spy_timestamp) and spy_timestamp == expected and "SPY" in aligned_symbols
     )
 
     scan["expected_data_timestamp"] = expected.isoformat()
@@ -271,7 +275,7 @@ def _run_aligned_scan(
         last_scan_path = scan_path
         last_details = details
 
-        if details["market_context_aligned"]:
+        if details["market_context_aligned"] and not details["missing_or_stale_symbols"]:
             print(
                 "Market context aligned: "
                 f"SPY={details['spy_context_timestamp']}, "
@@ -286,7 +290,7 @@ def _run_aligned_scan(
             )
 
         print(
-            "SPY market context is stale/missing; "
+            f"Incomplete watchlist: {details['missing_or_stale_symbols']}. "
             f"SPY={details['spy_context_timestamp']}, "
             f"expected={details['expected_data_timestamp']}."
         )
@@ -333,6 +337,11 @@ def run_single_strategy_attempt(
 
     today = _today_str()
     existing_state = load_open_position_state()
+    if existing_state and existing_state.get("status") == "open" and existing_state["signal_date"] != today:
+        return _write_and_return("alpaca_paper_strategy_entry", {
+            "paper_only": True, "submitted": False, "position_opened": False,
+            "reason": "blocked_unreconciled_open_state", "timestamp_et": now_et.isoformat(),
+        }, timestamp_tag)
     if existing_state and str(existing_state.get("signal_date", "")) == today:
         return _write_and_return(
             "alpaca_paper_strategy_entry",
@@ -341,13 +350,19 @@ def run_single_strategy_attempt(
                 "submitted": False,
                 "position_opened": False,
                 "reason": "already_traded_today",
-                "existing_state": existing_state,
+                "previous_status": existing_state["status"],
                 "timestamp_et": now_et.isoformat(),
             },
             timestamp_tag,
         )
 
     broker = AlpacaPaperBroker.from_env()
+
+    if not broker.clock_snapshot()["is_open"]:
+        return _write_and_return("alpaca_paper_strategy_entry", {
+            "paper_only": True, "submitted": False, "position_opened": False,
+            "reason": "blocked_market_closed", "timestamp_et": now_et.isoformat(),
+        }, timestamp_tag)
 
     # Repository state is not the sole one-trade-per-day authority. If a prior
     # state commit was lost, Alpaca's order history still prevents a duplicate.
@@ -373,8 +388,8 @@ def run_single_strategy_attempt(
                 "submitted": False,
                 "position_opened": False,
                 "reason": "blocked_existing_open_position_or_order",
-                "open_positions": open_positions,
-                "open_orders": open_orders,
+                "open_position_count": len(open_positions),
+                "open_order_count": len(open_orders),
                 "timestamp_et": now_et.isoformat(),
             },
             timestamp_tag,
@@ -390,14 +405,15 @@ def run_single_strategy_attempt(
 
     scan_summary = compact_scan(full_scan, alignment)
 
-    if not alignment.get("market_context_aligned", False):
+    if not alignment.get("market_context_aligned", False) or alignment["missing_or_stale_symbols"]:
         return _write_and_return(
             "alpaca_paper_strategy_entry",
             {
                 "paper_only": True,
                 "submitted": False,
                 "position_opened": False,
-                "reason": "market_context_stale_after_retries",
+                "reason": ("market_context_stale_after_retries" if not alignment["market_context_aligned"]
+                           else "blocked_incomplete_watchlist"),
                 "scan_summary": scan_summary,
                 "scan_path": str(scan_path),
                 "market_data_alignment": alignment,
@@ -437,48 +453,38 @@ def run_single_strategy_attempt(
     position_value = _safe_float(signal.get("position_value_preview"))
     requested_qty = _safe_float(signal.get("shares_preview"))
 
-    if position_value > MAX_RESEARCH_POSITION_VALUE + 0.01:
-        return _write_and_return(
-            "alpaca_paper_strategy_entry",
-            {
-                "paper_only": True,
-                "submitted": False,
-                "position_opened": False,
-                "reason": "blocked_position_value_exceeds_research_limit",
-                "selected_signal": selected_features(signal),
-                "scan_summary": scan_summary,
-                "position_value": position_value,
-                "max_position_value": MAX_RESEARCH_POSITION_VALUE,
-                "scan_path": str(scan_path),
-                "market_data_alignment": alignment,
-                "timestamp_et": pd.Timestamp.now(tz=CONFIG.timezone).isoformat(),
-            },
-            pd.Timestamp.now(tz=CONFIG.timezone).strftime("%Y%m%d_%H%M%S"),
-        )
+    def block(reason):
+        return _write_and_return("alpaca_paper_strategy_entry", {
+            "paper_only": True, "submitted": False, "position_opened": False, "reason": reason,
+            "selected_signal": selected_features(signal), "scan_summary": scan_summary,
+            "market_data_alignment": alignment, "alignment_attempts": alignment_attempts,
+            "timestamp_et": pd.Timestamp.now(tz=CONFIG.timezone).isoformat(),
+        }, timestamp_tag)
 
-    if requested_qty <= 0:
-        return _write_and_return(
-            "alpaca_paper_strategy_entry",
-            {
-                "paper_only": True,
-                "submitted": False,
-                "position_opened": False,
-                "reason": "blocked_non_positive_quantity",
-                "selected_signal": selected_features(signal),
-                "scan_summary": scan_summary,
-                "scan_path": str(scan_path),
-                "market_data_alignment": alignment,
-                "timestamp_et": pd.Timestamp.now(tz=CONFIG.timezone).isoformat(),
-            },
-            pd.Timestamp.now(tz=CONFIG.timezone).strftime("%Y%m%d_%H%M%S"),
-        )
-
+    preview = _safe_float(signal.get("entry_preview"))
+    stop = _safe_float(signal.get("stop_loss_preview"))
+    target = _safe_float(signal.get("take_profit_preview"))
+    if (not all(math.isfinite(v) and v > 0 for v in (position_value, requested_qty, preview, stop, target))
+            or not stop < preview < target or position_value > MAX_RESEARCH_POSITION_VALUE
+            or abs(position_value - requested_qty * preview) > 0.005
+            or (preview - stop) * position_value / preview > CONFIG.account_size * CONFIG.risk_per_trade_pct):
+        return block("blocked_invalid_sizing_or_levels")
+    if not broker.entry_submission_enabled() or not broker.exit_submission_enabled():
+        return block("blocked_entry_or_protection_disabled")
+    # Scans and network retries may cross a bar or the end of the window.
+    expected = pd.Timestamp(alignment["expected_data_timestamp"])
+    if expected != _expected_completed_timestamp() or (
+            not allow_outside_entry_window and not is_entry_window_now(CONFIG.timezone)):
+        return block("blocked_expired_entry_signal")
+    if broker.strategy_entry_submitted_for_date(today) or broker.open_positions() or broker.open_orders():
+        return block("blocked_broker_state_changed")
     client_order_id = f"paper-entry-{signal['symbol']}-{today}"
+    valid_until = expected + 2 * _interval_timedelta()
+    if not allow_outside_entry_window:
+        valid_until = min(valid_until, now_et.normalize() + pd.Timedelta(hours=11))
     order_result = broker.submit_market_buy(
-        symbol=str(signal["symbol"]),
-        qty=requested_qty,
-        confirm=confirm,
-        client_order_id=client_order_id,
+        symbol=str(signal["symbol"]), notional=position_value, confirm=confirm,
+        client_order_id=client_order_id, valid_until=valid_until.to_pydatetime(),
     )
 
     final_order = order_result.get("final_order", {})
@@ -486,7 +492,9 @@ def run_single_strategy_attempt(
     filled_qty = _safe_float(final_order.get("filled_qty"))
     fill_price = _safe_float(final_order.get("filled_avg_price"))
 
-    if filled_qty <= 0:
+    if not math.isfinite(filled_qty) or filled_qty < 0:
+        raise RuntimeError("Invalid broker entry quantity. Reconciliation required.")
+    if filled_qty == 0:
         return _write_and_return(
             "alpaca_paper_strategy_entry",
             {
@@ -504,6 +512,9 @@ def run_single_strategy_attempt(
             pd.Timestamp.now(tz=CONFIG.timezone).strftime("%Y%m%d_%H%M%S"),
         )
 
+    quantity(filled_qty)
+    if not math.isfinite(fill_price) or fill_price <= 0:
+        raise RuntimeError("Missing broker entry price. Reconciliation required.")
     effective_stop, effective_target = _fill_adjusted_levels(signal, fill_price)
     symbol = str(signal.get("symbol", "")).upper().strip()
 
@@ -511,7 +522,8 @@ def run_single_strategy_attempt(
         "status": "open",
         "symbol": symbol,
         "qty": filled_qty,
-        "qty_requested": requested_qty,
+        "qty_preview": requested_qty,
+        "notional_requested": position_value,
         "signal_date": today,
         "opened_at_et": pd.Timestamp.now(tz=CONFIG.timezone).isoformat(),
         "entry_preview": signal.get("entry_preview"),
@@ -546,7 +558,7 @@ def run_single_strategy_attempt(
             client_order_id=protective_client_order_id,
         )
         protective_order = protective_result.get("final_order", {})
-        new_state["protective_stop_client_order_id"] = protective_client_order_id
+        new_state["protective_stop_client_order_id"] = protective_order.get("client_order_id") or protective_client_order_id
         new_state["protective_stop_order_id"] = protective_order.get("id", "")
         new_state["protective_stop_status"] = protective_order.get("status", "")
         new_state["protective_stop_price"] = effective_stop
@@ -555,7 +567,7 @@ def run_single_strategy_attempt(
         new_state["protective_stop_client_order_id"] = protective_client_order_id
         new_state["protective_stop_status"] = "submission_failed"
         new_state["protective_stop_price"] = effective_stop
-        new_state["protective_stop_error"] = str(exc)
+        new_state["protective_stop_error"] = type(exc).__name__
 
     state_path = save_open_position_state(new_state)
 
@@ -614,11 +626,16 @@ def main() -> int:
     parser.add_argument("--allow-outside-entry-window", action="store_true")
     args = parser.parse_args()
 
-    run_single_strategy_attempt(
+    result = run_single_strategy_attempt(
         period=args.period,
         confirm=args.confirm,
         allow_outside_entry_window=args.allow_outside_entry_window,
     )
+    if result.get("submitted"):
+        status = result["order_result"]["final_order"].get("status")
+        if status not in TERMINAL or not result.get("position_opened"):
+            print("::error::Entry not confirmed. Check broker state and monitor.")
+            return 1
     return 0
 
 

@@ -11,12 +11,13 @@ import json
 import os
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from statistics import mean
+import numpy as np
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from daytrading.indicators import add_indicators
+from daytrading.config import CONFIG
 
 ET = ZoneInfo("America/New_York")
 FRICTION_BPS = 5  # Explicit scenario assumption, not measured trading slippage.
@@ -33,10 +34,49 @@ def load_ledger(path: Path) -> pd.DataFrame:
     missing = set(COLUMNS).difference(df.columns)
     if missing:
         raise ValueError(f"Trade ledger is missing columns: {sorted(missing)}")
-    df["realized_pnl"] = pd.to_numeric(df["realized_pnl"], errors="coerce")
-    df = df.loc[df["realized_pnl"].notna() & df["order_status"].eq("filled")].copy()
-    df = df.sort_values(["signal_date", "opened_at_et"]).reset_index(drop=True)
-    return df
+    filled = df["order_status"].eq("filled")
+    ledger = df.loc[filled].copy()
+    for key in ("qty", "entry_fill_price", "exit_fill_price", "realized_pnl"):
+        values = pd.to_numeric(ledger[key], errors="raise")
+        if not np.isfinite(values).all() or (key != "realized_pnl" and (values <= 0).any()):
+            raise ValueError(f"Invalid filled ledger values in {key}.")
+        ledger[key] = values
+    if ledger["signal_date"].duplicated().any() or (
+            "client_order_id" in ledger and (ledger["client_order_id"].isna().any()
+                                             or ledger["client_order_id"].duplicated().any())):
+        raise ValueError("Duplicate trade date or missing/duplicate exit ID.")
+    computed = (ledger["exit_fill_price"] - ledger["entry_fill_price"]) * ledger["qty"]
+    if ((computed - ledger["realized_pnl"]).abs() > 0.000000501).any():
+        raise ValueError("Recorded P/L is inconsistent with the paper fills.")
+    ledger = ledger.sort_values(["signal_date", "opened_at_et"]).reset_index(drop=True)
+    ledger.attrs["excluded_rows"] = int((~filled).sum())
+    return ledger
+
+
+def risk_summary(ledger: pd.DataFrame) -> dict:
+    """Sensitivity relative to recorded fills, never a forecast of actual costs."""
+    pnl = ledger["realized_pnl"].astype(float)
+    if pnl.empty:
+        return {}
+    cumulative = pnl.cumsum()
+    losses = pnl < 0
+    result = {
+        "median_pnl": round(float(pnl.median()), 6),
+        "max_closed_trade_drawdown": round(float((cumulative.cummax().clip(lower=0) - cumulative).max()), 6),
+        "longest_losing_streak": int(losses.groupby((~losses).cumsum()).sum().max()),
+        "pnl_without_best_trade": round(float(pnl.sum() - pnl.max()), 6),
+        "pnl_pct_of_fixed_research_capital": round(float(pnl.sum()) / CONFIG.account_size * 100, 6),
+    }
+    if {"qty", "entry_fill_price", "exit_fill_price"} <= set(ledger):
+        entry = ledger["qty"] * ledger["entry_fill_price"]
+        turnover = float((entry + ledger["qty"] * ledger["exit_fill_price"]).sum())
+        result["above_research_cap"] = int((entry > CONFIG.account_size * CONFIG.max_position_size_pct).sum())
+        result["max_entry_notional"] = round(float(entry.max()), 6)
+        result["break_even_extra_bps_per_side"] = round(float(pnl.sum()) * 10000 / turnover, 4)
+        result["pnl_after_extra_cost_bps_per_side"] = {
+            str(bps): round(float(pnl.sum()) - bps * turnover / 10000, 6) for bps in (1, 2, 5, 10)
+        }
+    return result
 
 
 def summarize_ledger(ledger: pd.DataFrame) -> dict:
@@ -74,6 +114,12 @@ def summarize_ledger(ledger: pd.DataFrame) -> dict:
     fill_minus_bar_bps = ((exit_fill[valid] / observed_close[valid]) - 1) * 10000
     return {
         "completed_trades": int(len(ledger)),
+        "excluded_nonfilled_or_legacy_rows": ledger.attrs.get("excluded_rows"),
+        "risk_and_cost_sensitivity": risk_summary(ledger),
+        "gross_winners": round(gross_win, 6),
+        "gross_losers": round(-gross_loss, 6),
+        "average_winner": round(float(winners.mean()), 6) if len(winners) else None,
+        "average_loser": round(float(losers.mean()), 6) if len(losers) else None,
         "winners": int(len(winners)),
         "losers": int(len(losers)),
         "realized_pnl": round(float(profits.sum()), 6),
@@ -101,7 +147,7 @@ def summarize_ledger(ledger: pd.DataFrame) -> dict:
     }
 
 
-def fetch_session_bars(client, symbol: str, signal_date: date, feed) -> pd.DataFrame:
+def fetch_session_bars(client, symbol: str, signal_date: date, feed, calendar=None) -> pd.DataFrame:
     from alpaca.data.requests import StockBarsRequest
     from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
@@ -126,6 +172,9 @@ def fetch_session_bars(client, symbol: str, signal_date: date, feed) -> pd.DataF
     # Regular trading hours only: match the strategy's use of prepost=False.
     clock = data["timestamp"].dt.time
     data = data.loc[(clock >= time(9, 30)) & (clock <= time(15, 55))].copy()
+    if calendar is not None:
+        closes = data["timestamp"].dt.strftime("%Y-%m-%d").map(calendar)
+        data = data.loc[data["timestamp"] < pd.to_datetime(closes, utc=True)].copy()
     data["symbol"] = symbol
     if data.empty:
         raise ValueError("No regular-session bars")
@@ -133,7 +182,7 @@ def fetch_session_bars(client, symbol: str, signal_date: date, feed) -> pd.DataF
 
 
 def replay_trade(trade: dict, bars: pd.DataFrame, *, vwap_bars: int = 2,
-                 ema_bars: int = 1, friction_bps: float = FRICTION_BPS) -> dict:
+                 ema_bars: int = 1, friction_bps: float = FRICTION_BPS, close=None) -> dict:
     """Decide using completed candles; model fills at following bar's open.
 
     The broker protective stop is approximated as a stop-price fill, with
@@ -143,11 +192,18 @@ def replay_trade(trade: dict, bars: pd.DataFrame, *, vwap_bars: int = 2,
     day = date.fromisoformat(str(trade["signal_date"]))
     session = bars.loc[bars["timestamp"].dt.date.eq(day)].copy()
     session = session.sort_values("timestamp").reset_index(drop=True)
-    if len(session) < 72:
-        raise ValueError(f"Incomplete session: only {len(session)} bars")
-    signal_time = pd.Timestamp(trade["opened_at_et"]).tz_convert(ET)
+    opening = pd.Timestamp(datetime.combine(day, time(9, 30), tzinfo=ET))
+    closing = pd.Timestamp(close).tz_convert(ET) if close else opening + pd.Timedelta(minutes=390)
+    cutoff = closing - pd.Timedelta(minutes=5)
+    expected = pd.date_range(opening, cutoff, freq="5min")
+    if (list(session["timestamp"]) != list(expected)
+            or not np.isfinite(session[["open", "high", "low", "close", "vwap", "ema_9", "ema_20"]]).all().all()
+            or ("volume" in session and not session["volume"].gt(0).all())):
+        raise ValueError("Missing, duplicate or invalid exchange-session candles")
+    filled = trade.get("entry_order_filled_at")
+    signal_time = pd.Timestamp(filled if pd.notna(filled) and filled else trade["opened_at_et"]).tz_convert(ET)
     start = signal_time.floor("5min")
-    eligible = session.index[session["timestamp"] > start].tolist()
+    eligible = session.index[session["timestamp"] >= start].tolist()
     if not eligible:
         raise ValueError("Entry has no subsequent complete candles")
 
@@ -175,26 +231,36 @@ def replay_trade(trade: dict, bars: pd.DataFrame, *, vwap_bars: int = 2,
         reason = None
         model_fill = None
 
-        if float(candle["low"]) <= stop:
+        # A partially held bar has an observable close but ambiguous extremes.
+        partial = candle["timestamp"] < signal_time
+        low, high = (float(candle["close"]),) * 2 if partial else (float(candle["low"]), float(candle["high"]))
+        at_cutoff = candle["timestamp"] + pd.Timedelta(minutes=5) >= cutoff
+        if low <= stop and not partial:
             reason = "stop_loss"
             model_fill = min(stop, float(candle["open"])) * (1 - friction_bps / 10000)
-        elif float(candle["high"]) >= target:
+        elif at_cutoff:
+            reason = "end_of_day"
+        elif low <= stop:
+            reason = "stop_loss"
+        elif high >= target:
             reason = "take_profit"
         elif bool(below_confirmed.iloc[idx]):
             reason = f"lost_vwap_{vwap_bars}bar"
         elif bool(ema_confirmed.iloc[idx]):
             reason = "ema_trend_failure"
-        elif candle["timestamp"].time() >= time(15, 50):
-            reason = "end_of_day"
 
         if reason:
+            # Stop time is only known to a five-minute interval.
+            execution = candle["timestamp"]
             if model_fill is None:
                 if next_candle is None:
                     raise ValueError("Exit trigger without following execution bar")
+                execution = next_candle["timestamp"]
                 model_fill = float(next_candle["open"]) * (1 - friction_bps / 10000)
             return {
                 "reason": reason,
                 "trigger_bar": candle["timestamp"].isoformat(),
+                "modeled_exit_at": execution.isoformat(),
                 "modeled_exit_price": round(model_fill, 5),
                 "modeled_pnl": round((model_fill - entry) * qty, 6),
                 "stop": round(stop, 4),
@@ -203,19 +269,21 @@ def replay_trade(trade: dict, bars: pd.DataFrame, *, vwap_bars: int = 2,
     raise ValueError("Replay did not find an exit")
 
 
-def evaluate(ledger: pd.DataFrame, client, feed) -> tuple[list[dict], list[dict]]:
+def evaluate(ledger: pd.DataFrame, client, feed, calendar=None) -> tuple[list[dict], list[dict]]:
     results, errors = [], []
     for _, trade in ledger.iterrows():
         row = trade.to_dict()
         key = {"date": str(row["signal_date"]), "symbol": str(row["symbol"])}
         try:
-            bars = fetch_session_bars(client, key["symbol"], date.fromisoformat(key["date"]), feed)
-            baseline = replay_trade(row, bars, vwap_bars=2, ema_bars=1)
-            vwap3 = replay_trade(row, bars, vwap_bars=3, ema_bars=1)
-            ema2 = replay_trade(row, bars, vwap_bars=2, ema_bars=2)
-            actual_exit = pd.Timestamp(row["closed_at_et"]).tz_convert(ET)
-            trigger = pd.Timestamp(baseline["trigger_bar"])
-            time_diff = round(abs((actual_exit - trigger).total_seconds()) / 60, 1)
+            close = calendar[key["date"]] if calendar is not None else None
+            bars = fetch_session_bars(client, key["symbol"], date.fromisoformat(key["date"]), feed, calendar)
+            baseline = replay_trade(row, bars, vwap_bars=2, ema_bars=1, close=close)
+            vwap3 = replay_trade(row, bars, vwap_bars=3, ema_bars=1, close=close)
+            ema2 = replay_trade(row, bars, vwap_bars=2, ema_bars=2, close=close)
+            filled = row.get("exit_order_filled_at")
+            actual_exit = pd.Timestamp(filled if pd.notna(filled) and filled else row["closed_at_et"]).tz_convert(ET)
+            modeled_exit = pd.Timestamp(baseline["modeled_exit_at"])
+            time_diff = round(abs((actual_exit - modeled_exit).total_seconds()) / 60, 1)
             results.append({
                 **key,
                 "actual_reason": str(row["exit_reason"]),
@@ -223,7 +291,8 @@ def evaluate(ledger: pd.DataFrame, client, feed) -> tuple[list[dict], list[dict]
                 "baseline": baseline,
                 "vwap3": vwap3,
                 "ema2": ema2,
-                "baseline_reason_matches": baseline["reason"] == row["exit_reason"],
+                "baseline_reason_matches": baseline["reason"] == (
+                    "stop_loss" if row["exit_reason"] == "stop_loss_broker" else row["exit_reason"]),
                 "baseline_exit_timing_difference_minutes": time_diff,
                 "vwap3_delta": round(vwap3["modeled_pnl"] - baseline["modeled_pnl"], 6),
                 "ema2_delta": round(ema2["modeled_pnl"] - baseline["modeled_pnl"], 6),
@@ -307,7 +376,12 @@ def main() -> None:
         if not key or not secret:
             raise RuntimeError("Missing market-data credentials; pass --no-market for an offline ledger audit")
         client = StockHistoricalDataClient(key, secret)
-        rows, errors = evaluate(ledger, client, DataFeed.SIP)
+        from audit.exchange_calendar import completed_sessions
+        first = date.fromisoformat(ledger["signal_date"].min()) - timedelta(days=14)
+        calendar = completed_sessions(first, date.fromisoformat(ledger["signal_date"].max()))
+        rows, errors = evaluate(ledger, client, DataFeed.SIP, calendar)
+        if errors:
+            print(f"::warning::{len(errors)} historical sessions excluded. See replay errors.")
         summary["replay"] = summarize_replay(rows, errors)
         (args.output / "replay_trades.json").write_text(
             json.dumps(rows, indent=2, default=str) + "\n", encoding="utf-8"

@@ -12,7 +12,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from daytrading.diagnostics import DIAGNOSTICS_DIR
+from daytrading.diagnostics import DIAGNOSTICS_DIR, GAP_THRESHOLD_MINUTES
+from daytrading.config import WATCHLIST
 
 ET = ZoneInfo("America/New_York")
 SLOTS = [f"10:{m:02d}" for m in range(15, 60, 5)]
@@ -31,6 +32,43 @@ def load_events(directory: Path = DIAGNOSTICS_DIR) -> list[dict]:
             except json.JSONDecodeError as exc:
                 raise ValueError(f"Corrupt audit row at {path}:{i}: {exc}") from exc
     return events
+
+
+def monitoring_gaps(events):
+    """Recalculate from timestamps, including gaps that ended with an exit."""
+    previous = None
+    gaps = []
+    for event in sorted((e for e in events if e.get("kind") == "monitor"),
+                        key=lambda e: e["timestamp_utc"]):
+        if (previous and previous.get("state_open_after")
+                and previous.get("state_signal_date") == event.get("state_signal_date")
+                and previous.get("symbol") == event.get("symbol")):
+            age = (datetime.fromisoformat(event["timestamp_utc"]) -
+                   datetime.fromisoformat(previous["timestamp_utc"])).total_seconds() / 60
+            if age >= GAP_THRESHOLD_MINUTES:
+                gaps.append({"symbol": event["symbol"], "from": previous["timestamp_et"],
+                             "to": event["timestamp_et"], "minutes": round(age, 2)})
+        previous = event
+    return gaps
+
+
+def complete_scan(e):
+    rows = e.get("scan_summary") or []
+    context = e.get("market_data_alignment") or {}
+    return (len(rows) == len(WATCHLIST) and {r.get("symbol") for r in rows} == set(WATCHLIST)
+            and context.get("market_context_aligned") and not context.get("missing_or_stale_symbols")
+            and all(r.get("aligned_to_expected_bar") and r.get("input_complete", True)
+                    and r.get("reason") != "missing_indicator" for r in rows))
+
+
+def _scan_slot(event):
+    # A slow scan can finish after the next boundary. Attribute it to
+    # the candle actually examined, never to the later write timestamp.
+    expected = (event.get("market_data_alignment") or {}).get("expected_data_timestamp")
+    if expected:
+        return (datetime.fromisoformat(expected).astimezone(ET) + timedelta(minutes=5)).strftime("%H:%M")
+    stamp = datetime.fromisoformat(event["timestamp_et"]).astimezone(ET)
+    return f"{stamp.hour:02d}:{stamp.minute // 5 * 5:02d}"
 
 
 def summarize_coverage(events: list[dict], expected_sessions=None) -> dict:
@@ -59,17 +97,11 @@ def summarize_coverage(events: list[dict], expected_sessions=None) -> dict:
             ("blocked_", "market_context_stale", "entry_not_filled")
         )]
         # The scanner stops once a trade was placed: later slots are not expected.
-        stop_time = datetime.fromisoformat(filled[0]["timestamp_et"]).astimezone(ET) if filled else None
-        expected = [
-            slot for slot in SLOTS
-            if stop_time is None or slot <= stop_time.strftime("%H:%M")
-        ]
-        # Compact and unambiguous 5-minute slot floors.
-        seen = {
-            f"{datetime.fromisoformat(e['timestamp_et']).astimezone(ET).hour:02d}:"
-            f"{datetime.fromisoformat(e['timestamp_et']).astimezone(ET).minute // 5 * 5:02d}"
-            for e in entries if e.get("timestamp_et")
-        }
+        stop_slot = _scan_slot(filled[0]) if filled else None
+        expected = [slot for slot in SLOTS if not stop_slot or slot <= stop_slot]
+        seen = {_scan_slot(e) for e in scans}
+        complete = {_scan_slot(e) for e in scans if complete_scan(e)}
+        unverified = [slot for slot in expected if slot not in complete]
         missed = [slot for slot in expected if slot not in seen]
         eligible_without_fill = []
         for e in scans:
@@ -90,7 +122,7 @@ def summarize_coverage(events: list[dict], expected_sessions=None) -> dict:
             "missing_entire_session" if not entries else
             "complete_observed_no_signal" if not filled and not missed and not blocked
             and len(scans) >= len(expected) and all(e.get("outcome") == "no_active_signal" for e in entries)
-            and not unavailable and not missing_context
+            and not unavailable and not missing_context and not unverified and not eligible_without_fill
             else "trade_recorded" if filled else "incomplete_or_unverified"
         )
         days.append({
@@ -101,6 +133,8 @@ def summarize_coverage(events: list[dict], expected_sessions=None) -> dict:
             "expected_slots_until_first_trade": expected,
             "observed_slots": sorted(seen.intersection(SLOTS)),
             "missing_slots": missed,
+            "unverified_scan_slots": unverified,
+            "verified_scan_slots": len(expected) - len(unverified),
             "blocked_or_unfilled_evaluations": len(blocked),
             "scans_with_missing_or_stale_symbols": unavailable,
             "scans_with_unaligned_market_context": missing_context,
@@ -109,6 +143,9 @@ def summarize_coverage(events: list[dict], expected_sessions=None) -> dict:
             "outcomes": dict(Counter(e.get("outcome", "") for e in entries)),
         })
     return {
+        "monitoring_gaps": monitoring_gaps(events),
+        "scans_expected_through_fill": sum(len(d["expected_slots_until_first_trade"]) for d in days),
+        "scans_verified_through_fill": sum(d["verified_scan_slots"] for d in days),
         "days_with_entry_records": sum(d["entry_decisions"] > 0 for d in days),
         "days_without_trades": sum(d["entry_decisions"] > 0 and not d["order_filled"] for d in days),
         "calendar_sessions_checked": len(expected_sessions) if expected_sessions is not None else None,

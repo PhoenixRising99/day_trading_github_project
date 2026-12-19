@@ -117,7 +117,12 @@ while :; do
   if (( RC == 0 && PUBLISHED == 1 )) && [[ "$STATUS" != open ]] && { [[ "$RECOVERY_MODE_INPUT" == true ]] || [[ "$NOW_ET" > "11:04" ]]; }; then
     break
   fi
-  SLEEP=$((300 - ($(date +%s) - CYCLE_START)))
+  # Anchor to candle boundaries instead of carrying runner startup latency
+  # through every exit. Retry a degraded open-position cycle within a minute.
+  NEXT_CYCLE=$(( (CYCLE_START / 300 + 1) * 300 + 45 ))
+  NOW_SECONDS="$(date +%s)"
+  SLEEP=$(( NEXT_CYCLE - NOW_SECONDS ))
+  if [[ "$STATUS" == open ]] && (( RC != 0 && SLEEP > 60 )); then SLEEP=60; fi
   if (( SLEEP > 0 )); then sleep "$SLEEP"; fi
 done
 stage_state || exit 1
@@ -129,9 +134,12 @@ if (( RC != 0 )); then
 fi
 STATUS="$(status)" || exit 1
 NOW_ET="$(TZ=America/New_York date +%H:%M)"
-if [[ "$STATUS" == open && "$NOW_ET" < "15:55" ]]; then
+if [[ "$STATUS" == open && "$NOW_ET" < "16:00" ]]; then
   gh api "repos/$GITHUB_REPOSITORY/actions/workflows/alpaca_paper_trading_session.yml/dispatches" \
     -f ref=main -f 'inputs[session_mode]=true' -f 'inputs[recovery_mode]=true'
+elif [[ "$STATUS" == open ]]; then
+  echo "::error::Session ended with an unresolved paper position. Check Alpaca and the ledger."
+  exit 1
 fi
 if (( CYCLE_ERRORS > 0 )); then
   echo "::error::$CYCLE_ERRORS degraded cycles; inspect artifacts for any monitoring or persistence gaps."

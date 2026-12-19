@@ -174,12 +174,7 @@ def _latest_completed_rows(
         candidates = candidates[candidates["volume"] >= min_volume].copy()
 
     if candidates.empty:
-        return (
-            data.sort_values(["symbol", "timestamp"])
-            .groupby("symbol", as_index=False)
-            .tail(1)
-            .copy()
-        )
+        return candidates
 
     return (
         candidates.sort_values(["symbol", "timestamp"])
@@ -329,12 +324,24 @@ def paper_scan(
     previews = []
 
     for _, row in latest_rows.iterrows():
+        # Aligned last timestamps alone do not rule out missing intraday candles.
+        complete = True
+        if "volume" in data:
+            used = data.loc[(data["symbol"] == row["symbol"])
+                            & (data["timestamp"].dt.date == today)
+                            & (data["timestamp"] <= row["timestamp"])]
+            expected = pd.date_range(scan_timestamp.normalize() + pd.Timedelta(hours=9, minutes=30),
+                                     row["timestamp"], freq=_interval_to_timedelta(config.interval))
+            complete = (pd.DatetimeIndex(used["timestamp"]).equals(expected)
+                        and bool((used["volume"] > 0).all()))
         setup = evaluate_long_setup(row, strategy_params)
         raw_signal = setup["raw_signal"]
         entry_window_open = is_entry_window(row["timestamp"])
-        signal = raw_signal and entry_window_open
+        signal = raw_signal and entry_window_open and complete
 
-        if raw_signal and not entry_window_open:
+        if not complete:
+            reason = "incomplete_session_bars"
+        elif raw_signal and not entry_window_open:
             reason = "blocked_outside_entry_window"
         else:
             reason = setup["reason"]
@@ -361,6 +368,7 @@ def paper_scan(
                 "symbol": row["symbol"],
                 "last_price": round(row["close"], 4),
                 "signal": bool(signal),
+                "input_complete": complete,
                 "raw_signal_before_time_filter": bool(raw_signal),
                 "entry_window_open": bool(entry_window_open),
                 "setup_score": setup["score"],
@@ -530,7 +538,12 @@ def _evaluate_exit_for_trade(
     stop_loss = float(trade["stop_loss_preview"])
     take_profit = float(trade["take_profit_preview"])
 
-    rows = symbol_data[symbol_data["timestamp"] > entry_time].copy()
+    # Manual diagnostics must also ignore incomplete or later-session bars.
+    interval = _interval_to_timedelta(config.interval)
+    rows = symbol_data.loc[(symbol_data["timestamp"] > entry_time)
+                           & (symbol_data["timestamp"].dt.date == entry_time.date())
+                           & (symbol_data["volume"] > 0)
+                           & (symbol_data["timestamp"] + interval <= pd.Timestamp.now(tz=config.timezone))].copy()
     rows = rows.sort_values("timestamp")
 
     if rows.empty:
@@ -544,7 +557,7 @@ def _evaluate_exit_for_trade(
         # if both stop and target are touched in the same 5-minute candle,
         # count the stop first.
         if row["low"] <= stop_loss:
-            exit_price = stop_loss * (1 - config.slippage_pct)
+            exit_price = min(stop_loss, float(row["open"])) * (1 - config.slippage_pct)
             exit_reason = "stop_loss"
         elif row["high"] >= take_profit:
             exit_price = take_profit * (1 - config.slippage_pct)

@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
+
+from daytrading.config import CONFIG, WATCHLIST
+from daytrading.broker.validation import INACTIVE, TERMINAL, number, quantity
 
 from alpaca.common.exceptions import APIError
 from requests.exceptions import ConnectionError as RequestConnectionError, Timeout as RequestTimeout
@@ -33,17 +37,7 @@ ENTRY_CONFIRM_VALUE = "SUBMIT_ALPACA_PAPER_STRATEGY_ORDER"
 EXIT_CONFIRM_VALUE = "SUBMIT_ALPACA_PAPER_EXIT_ORDER"
 TEST_CONFIRM_VALUE = "SUBMIT_ALPACA_PAPER_TEST"
 
-TERMINAL_ORDER_STATUSES = {
-    "filled",
-    "canceled",
-    "cancelled",
-    "expired",
-    "rejected",
-    "replaced",
-    "stopped",
-    "suspended",
-    "calculated",
-}
+TERMINAL_ORDER_STATUSES = TERMINAL
 
 
 def _read_with_retry(operation, *, attempts: int = 3):
@@ -107,7 +101,7 @@ def _is_true(value: Any) -> bool:
 
 
 def _format_qty(value: float) -> str:
-    return f"{float(value):.6f}".rstrip("0").rstrip(".")
+    return f"{quantity(value):.9f}".rstrip("0").rstrip(".")
 
 
 def _format_price(value: float) -> float:
@@ -123,8 +117,8 @@ class AlpacaPaperBroker:
     stop/target/VWAP/EMA/end-of-day logic is handled by the position monitor.
     """
 
-    api_key: str
-    secret_key: str
+    api_key: str = field(repr=False)
+    secret_key: str = field(repr=False)
     paper: bool = True
 
     @classmethod
@@ -138,14 +132,19 @@ class AlpacaPaperBroker:
         if not secret_key:
             raise AlpacaConfigError("Missing environment variable: ALPACA_SECRET_KEY")
 
-        paper = paper_raw not in {"false", "0", "no", "live"}
+        paper = _is_true(paper_raw)
         if not paper:
             raise AlpacaConfigError("ALPACA_PAPER is not true. This integration is paper-only.")
 
         return cls(api_key=api_key, secret_key=secret_key, paper=True)
 
     def client(self) -> TradingClient:
-        return TradingClient(self.api_key, self.secret_key, paper=True)
+        # alpaca-py otherwise retries POSTs on 429/504 and has no socket
+        # timeout. Keep retries in _read_with_retry, exclusively for reads.
+        client = TradingClient(self.api_key, self.secret_key, paper=True)
+        client._retry = 0
+        client._session.request = partial(client._session.request, timeout=(5, 10))
+        return client
 
     def account_snapshot(self) -> dict:
         data = _model_to_dict(_read_with_retry(lambda: self.client().get_account()))
@@ -272,7 +271,10 @@ class AlpacaPaperBroker:
             raise
         return self._order_snapshot(order)
 
-    def cancel_order(self, order_id: str, *, timeout_seconds: int = 20) -> dict:
+    def cancel_order(self, order_id: str, *, confirm: str, timeout_seconds: int = 20) -> dict:
+        if confirm != EXIT_CONFIRM_VALUE:
+            raise AlpacaSafetyError("Canceling protection requires exit confirmation.")
+        self.assert_submission_enabled("exit")
         if not order_id:
             return {}
         try:
@@ -285,49 +287,28 @@ class AlpacaPaperBroker:
         except Exception as exc:
             return {"id": order_id, "cancel_error": str(exc)}
 
-    def _existing_or_retry_client_id(
-        self,
-        client_order_id: str | None,
-    ) -> tuple[str | None, dict]:
-        """
-        Reuse an existing live/filled order. If a prior deterministic ID ended
-        terminal with zero fill, return a unique retry ID so recovery can proceed.
+    def resolve_order_id(self, client_order_id: str, *, retry_zero=False):
+        """Walk deterministic successors only for proven zero-fill cancellations.
+
+        A lost response must resolve to the same order on a fresh runner.
+        A replacement, partial fill, missing status or pending cancel can
+        never authorize another full-sized order.
         """
         if not client_order_id:
-            return None, {}
-
-        existing = self.get_order_by_client_order_id(client_order_id)
-        if not existing:
-            return client_order_id, {}
-
-        status = str(existing.get("status", "")).lower()
-        filled_qty = _safe_float(existing.get("filled_qty")) or 0.0
-
-        if status not in TERMINAL_ORDER_STATUSES:
-            order_id = str(existing.get("id", ""))
-            final = self.wait_for_order_terminal(order_id) if order_id else existing
-            final_status = str(final.get("status", "")).lower()
-            final_filled = _safe_float(final.get("filled_qty")) or 0.0
-
-            if final_status == "filled":
-                return client_order_id, final
-
-            if final_status not in TERMINAL_ORDER_STATUSES:
-                # Still live after the poll timeout: do not duplicate it.
-                return client_order_id, final
-
-            # Terminal-but-not-filled (including partial/cancelled): retry the
-            # remaining quantity with a new client ID.
-            retry_id = f"{client_order_id}-retry-{int(time.time())}"
-            return retry_id[:48], {}
-
-        if status == "filled":
-            return client_order_id, existing
-
-        # Terminal-but-not-filled (including partial/cancelled) is safe to retry
-        # with a new deterministic-prefix client ID.
-        retry_id = f"{client_order_id}-retry-{int(time.time())}"
-        return retry_id[:48], {}
+            raise AlpacaSafetyError("A deterministic client ID is required.")
+        for index in range(10):
+            candidate = client_order_id if not index else f"{client_order_id}-r{index}"
+            if len(candidate) > 48:
+                raise AlpacaSafetyError("Client order ID too long for safe retry.")
+            existing = self.get_order_by_client_order_id(candidate)
+            if not existing:
+                return candidate, {}
+            if existing.get("client_order_id") != candidate:
+                raise AlpacaSafetyError("Returned order does not match requested client ID.")
+            if (not retry_zero or existing.get("status") not in INACTIVE
+                    or number(existing.get("filled_qty")) != 0):
+                return candidate, existing
+        raise AlpacaSafetyError("Paper order retry history requires reconciliation.")
 
     def wait_for_order_terminal(
         self,
@@ -436,6 +417,9 @@ class AlpacaPaperBroker:
         if confirm != TEST_CONFIRM_VALUE:
             raise AlpacaSafetyError(f"Confirmation string did not match {TEST_CONFIRM_VALUE}.")
 
+        if (symbol.strip().upper() not in WATCHLIST or quantity(qty) > 1
+                or not 0 < number(limit_price) <= 1):
+            raise AlpacaSafetyError("Smoke tests are restricted to the watchlist, one share and $1.")
         self.assert_submission_enabled("test")
         self.assert_account_can_trade()
 
@@ -470,55 +454,40 @@ class AlpacaPaperBroker:
         }
 
     def submit_market_buy(
-        self,
-        *,
-        symbol: str,
-        qty: float,
-        confirm: str,
-        client_order_id: str | None = None,
+        self, *, symbol: str, notional: float, confirm: str, client_order_id: str,
+        valid_until,
     ) -> dict:
+        from datetime import datetime, timezone
         if confirm != ENTRY_CONFIRM_VALUE:
-            raise AlpacaSafetyError(f"Confirmation string did not match {ENTRY_CONFIRM_VALUE}.")
-        if qty <= 0:
-            raise AlpacaSafetyError(f"Quantity must be positive. Received: {qty}")
-
+            raise AlpacaSafetyError("Paper entry confirmation required.")
+        cap = number(CONFIG.account_size) * number(CONFIG.max_position_size_pct)
+        if symbol not in WATCHLIST or not 0 < number(notional) <= cap:
+            raise AlpacaSafetyError("Invalid paper symbol or notional above research cap.")
         self.assert_submission_enabled("entry")
+        self.assert_submission_enabled("exit")
         self.assert_account_can_trade()
-
-        effective_client_id, existing = self._existing_or_retry_client_id(client_order_id)
+        _, existing = self.resolve_order_id(client_order_id)
         if existing:
-            return {
-                "paper_only": True,
-                "order_kind": "simple_market_buy",
-                "symbol": symbol.upper().strip(),
-                "qty_requested": _format_qty(qty),
-                "reused_existing_order": True,
-                "submitted_order": existing,
-                "final_order": existing,
-            }
-
-        kwargs: dict[str, Any] = {
-            "symbol": symbol.upper().strip(),
-            "qty": _format_qty(qty),
-            "side": OrderSide.BUY,
-            "time_in_force": TimeInForce.DAY,
-        }
-        if effective_client_id:
-            kwargs["client_order_id"] = effective_client_id
-
-        submitted = self.client().submit_order(order_data=MarketOrderRequest(**kwargs))
-        submitted_snapshot = self._order_snapshot(submitted)
-        final_snapshot = self.wait_for_order_terminal(submitted_snapshot.get("id", ""))
-
-        return {
-            "paper_only": True,
-            "order_kind": "simple_market_buy",
-            "symbol": symbol.upper().strip(),
-            "qty_requested": _format_qty(qty),
-            "submitted_order": submitted_snapshot,
-            "final_order": final_snapshot,
-        }
-
+            raise AlpacaSafetyError("An entry already exists. Reconcile before trading.")
+        # Sizing in dollars enforces the research budget even if price moves
+        # between scan and execution. Protect the actual fractional fill.
+        request = MarketOrderRequest(symbol=symbol, notional=notional, side=OrderSide.BUY,
+                                     time_in_force=TimeInForce.DAY, client_order_id=client_order_id)
+        client = self.client()
+        if not self.clock_snapshot()["is_open"] or datetime.now(timezone.utc) >= valid_until:
+            raise AlpacaSafetyError("Market closed or completed entry bar expired during preflight.")
+        submitted = self._order_snapshot(client.submit_order(order_data=request))
+        final = self.wait_for_order_terminal(submitted["id"])
+        if final.get("status") not in TERMINAL:
+            # Bound additional exposure from a delayed or partial entry.
+            try:
+                client.cancel_order_by_id(submitted["id"])
+            except Exception:
+                pass  # A fill may have won the race. Read the actual status.
+            final = self.wait_for_order_terminal(submitted["id"], timeout_seconds=10)
+        return {"paper_only": True, "order_kind": "simple_market_buy",
+                "symbol": symbol, "notional_requested": notional,
+                "submitted_order": submitted, "final_order": final}
 
     def submit_protective_stop_sell(
         self,
@@ -534,14 +503,15 @@ class AlpacaPaperBroker:
             raise AlpacaSafetyError(
                 "Confirmation string did not authorize a paper protective exit."
             )
-        if qty <= 0 or stop_price <= 0:
+        quantity(qty)
+        if number(stop_price) <= 0:
             raise AlpacaSafetyError("Protective stop requires positive quantity and stop price.")
 
         # Protective risk control is an exit capability.
         self.assert_submission_enabled("exit")
         self.assert_account_can_trade()
 
-        effective_client_id, existing = self._existing_or_retry_client_id(client_order_id)
+        effective_client_id, existing = self.resolve_order_id(client_order_id, retry_zero=True)
         if existing:
             return {
                 "paper_only": True,
@@ -586,13 +556,12 @@ class AlpacaPaperBroker:
     ) -> dict:
         if confirm != EXIT_CONFIRM_VALUE:
             raise AlpacaSafetyError(f"Confirmation string did not match {EXIT_CONFIRM_VALUE}.")
-        if qty <= 0:
-            raise AlpacaSafetyError(f"Quantity must be positive. Received: {qty}")
+        quantity(qty)
 
         self.assert_submission_enabled("exit")
         self.assert_account_can_trade()
 
-        effective_client_id, existing = self._existing_or_retry_client_id(client_order_id)
+        effective_client_id, existing = self.resolve_order_id(client_order_id, retry_zero=True)
         if existing:
             return {
                 "paper_only": True,

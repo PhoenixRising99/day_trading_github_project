@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
 from daytrading.broker import AlpacaPaperBroker
-from daytrading.config import CONFIG
+from daytrading.broker.alpaca_paper import EXIT_CONFIRM_VALUE, AlpacaSafetyError
+from daytrading.broker.validation import INACTIVE, TERMINAL, number, quantity, valid_stop
+from daytrading.config import CONFIG, WATCHLIST
 from daytrading.diagnostics import write_event
 from daytrading.data_fetch import fetch_intraday_data
 from daytrading.indicators import add_indicators
 from daytrading.market_snapshots import capture_frame
-from daytrading.position_state import load_open_position_state, save_open_position_state
+from daytrading.position_state import atomic_write, load_open_position_state, save_open_position_state
 from daytrading.strategy import momentum_exit_signal
 
 
@@ -87,23 +90,45 @@ def _latest_completed_row(symbol_data: pd.DataFrame, now_et: pd.Timestamp) -> pd
 def _append_exit_log(row: dict[str, Any]) -> Path:
     path = logs_dir() / "alpaca_paper_exit_log.csv"
     frame = pd.DataFrame([row])
-
     if path.exists():
-        try:
-            existing = pd.read_csv(path)
-            duplicate = (
-                existing.get("client_order_id", pd.Series(dtype=str))
-                .astype(str)
-                .eq(str(row.get("client_order_id", "")))
-            )
-            if duplicate.any():
-                return path
-            frame = pd.concat([existing, frame], ignore_index=True)
-        except pd.errors.EmptyDataError:
-            pass
+        # Preserve historical text exactly, including previous prices and IDs.
+        existing = pd.read_csv(path, dtype=str, keep_default_na=False)
+        duplicate = existing.loc[existing["client_order_id"].eq(row["client_order_id"])]
+        if not duplicate.empty:
+            old = duplicate.iloc[0]
+            if (len(duplicate) != 1 or any(old[k] != row[k] for k in ("symbol", "signal_date"))
+                    or any(number(old[k]) != number(row[k]) for k in
+                           ("qty", "entry_fill_price", "exit_fill_price", "realized_pnl"))):
+                raise ValueError("Conflicting exit ledger record. Reconciliation required.")
+            return path
+        if existing["signal_date"].eq(row["signal_date"]).any():
+            raise ValueError("An exit already exists for this signal date.")
+        frame = pd.concat([existing, frame], ignore_index=True)
+    return atomic_write(path, frame.to_csv(index=False))
 
-    frame.to_csv(path, index=False)
-    return path
+
+def _bar_exit(latest, state: dict) -> str | None:
+    """OHLC extremes before the actual fill cannot trigger a software exit.
+
+    A partially held candle has a usable post-fill close and momentum reading.
+    The broker-side stop is active independently throughout the holding period.
+    """
+    stamp = pd.Timestamp(latest["timestamp"])
+    opened = pd.Timestamp(state.get("entry_filled_at") or state["opened_at_et"])
+    if opened.tzinfo is None or stamp.tzinfo is None:
+        raise ValueError("Expected timezone-aware fill and bar timestamps.")
+    if stamp + _interval_timedelta() <= opened:
+        return None
+    high = latest["high"] if stamp >= opened else latest["close"]
+    low = latest["low"] if stamp >= opened else latest["close"]
+    stop = state.get("stop_loss") or state.get("stop_loss_preview")
+    target = state.get("take_profit") or state.get("take_profit_preview")
+    if stop and float(low) <= float(stop):
+        return "stop_loss"
+    if target and float(high) >= float(target):
+        return "take_profit"
+    exit_now, reason = momentum_exit_signal(latest)
+    return reason if exit_now else None
 
 
 def _market_cutoff_et(broker: AlpacaPaperBroker, now_et: pd.Timestamp) -> pd.Timestamp | None:
@@ -115,7 +140,7 @@ def _market_cutoff_et(broker: AlpacaPaperBroker, now_et: pd.Timestamp) -> pd.Tim
     """
     clock = broker.clock_snapshot()
     raw_close = clock.get("next_close")
-    if not raw_close:
+    if not clock.get("is_open") or not raw_close:
         return None
 
     close_ts = pd.Timestamp(raw_close)
@@ -130,17 +155,22 @@ def _market_cutoff_et(broker: AlpacaPaperBroker, now_et: pd.Timestamp) -> pd.Tim
 
 
 def _protective_snapshot(broker: AlpacaPaperBroker, state: dict[str, Any]) -> dict:
-    order_id = str(state.get("protective_stop_order_id", "") or "")
+    order_id = state.get("protective_stop_order_id")
+    client_id = state.get("protective_stop_client_order_id")
     if order_id:
-        try:
-            return broker.get_order_snapshot(order_id)
-        except Exception:
-            pass
-
-    client_id = str(state.get("protective_stop_client_order_id", "") or "")
-    if client_id:
-        return broker.get_order_by_client_order_id(client_id)
-    return {}
+        snap = broker.get_order_snapshot(order_id)
+    elif client_id:
+        snap = broker.get_order_by_client_order_id(client_id)
+    else:
+        return {}
+    if (order_id and (not snap or snap.get("id") != order_id)) or (snap and (
+            (snap.get("client_order_id") and not snap["client_order_id"].startswith("paper-protective-stop-"))
+            or (client_id and snap.get("client_order_id") != client_id)
+            or (snap.get("symbol") and snap["symbol"] != state.get("symbol"))
+            or (snap.get("side") and snap["side"] != "sell")
+            or (snap.get("order_type") and snap["order_type"] != "stop"))):
+        raise AlpacaSafetyError("Cannot establish identity of the tracked stop.")
+    return snap
 
 
 def _save_protective_snapshot(state: dict[str, Any], snapshot: dict) -> None:
@@ -158,7 +188,7 @@ def _save_protective_snapshot(state: dict[str, Any], snapshot: dict) -> None:
     save_open_position_state(state)
 
 
-def _cancel_protective_stop(broker: AlpacaPaperBroker, state: dict[str, Any]) -> dict:
+def _cancel_protective_stop(broker: AlpacaPaperBroker, state: dict[str, Any], *, confirm: str) -> dict:
     snap = _protective_snapshot(broker, state)
     if not snap:
         return {}
@@ -168,7 +198,12 @@ def _cancel_protective_stop(broker: AlpacaPaperBroker, state: dict[str, Any]) ->
         _save_protective_snapshot(state, snap)
         return snap
 
-    result = broker.cancel_order(str(snap.get("id", "")))
+    expected = f"paper-protective-stop-{state.get('symbol')}-{state.get('signal_date')}"
+    if (not snap.get("id") or snap.get("symbol") != state.get("symbol") or snap.get("side") != "sell"
+            or snap.get("order_type") != "stop"
+            or not re.fullmatch(re.escape(expected) + r"(?:-r\d+|-retry-\d+)?", snap.get("client_order_id") or "")):
+        raise AlpacaSafetyError("Refusing to cancel an unidentified stop.")
+    result = broker.cancel_order(str(snap["id"]), confirm=confirm)
     _save_protective_snapshot(state, result)
     return result
 
@@ -186,17 +221,14 @@ def _ensure_protective_stop(
 
     existing = _protective_snapshot(broker, state)
     existing_status = str(existing.get("status", "")).lower()
-    existing_qty = _safe_float(existing.get("qty"))
-
-    if existing and existing_status not in {
-        "filled", "canceled", "cancelled", "expired", "rejected", "replaced", "stopped"
-    } and abs(existing_qty - qty) < 1e-6:
-        return existing
-
-    base_client_id = str(
-        state.get("protective_stop_client_order_id")
-        or f"paper-protective-stop-{state.get('symbol','')}-{state.get('signal_date','')}"
-    )
+    if existing and existing_status not in INACTIVE:
+        _save_protective_snapshot(state, existing)
+        if existing_status == "filled" or valid_stop(existing, state, qty, pending=True):
+            return existing
+        raise AlpacaSafetyError("Existing stop is unverified or does not cover the position.")
+    if existing and number(existing.get("filled_qty")) != 0:
+        raise AlpacaSafetyError("Partial stop fill requires reconciliation.")
+    base_client_id = f"paper-protective-stop-{state['symbol']}-{state['signal_date']}"
     result = broker.submit_protective_stop_sell(
         symbol=str(state.get("symbol", "")),
         qty=qty,
@@ -212,6 +244,8 @@ def _ensure_protective_stop(
     state["protective_stop_order"] = result
     state.pop("protective_stop_error", None)
     save_open_position_state(state)
+    if order.get("status") != "filled" and not valid_stop(order, state, qty, pending=True):
+        raise AlpacaSafetyError("Broker did not confirm matching stop protection.")
     return order
 
 
@@ -228,16 +262,18 @@ def _record_closed_state(
     evaluated_bar: str = "",
     evaluated_close: float | None = None,
 ) -> dict[str, Any]:
-    entry_fill_price = _safe_float(state.get("entry_fill_price")) or _safe_float(
-        state.get("entry_preview")
-    )
-    realized_pnl = (
-        round((exit_fill_price - entry_fill_price) * filled_qty, 6)
-        if exit_fill_price and entry_fill_price and filled_qty
-        else None
-    )
-
     final_order = order_result.get("final_order", {})
+    entry_fill_price = float(number(state.get("entry_fill_price")))
+    if (not client_order_id or order_status != "filled" or final_order.get("status") != "filled"
+            or final_order.get("side") != "sell" or final_order.get("symbol") != state["symbol"]
+            or final_order.get("client_order_id") != client_order_id
+            or quantity(filled_qty) != quantity(state["qty"])
+            or quantity(final_order.get("filled_qty")) != quantity(filled_qty)
+            or number(final_order.get("filled_avg_price")) != number(exit_fill_price)
+            or entry_fill_price <= 0 or exit_fill_price <= 0):
+        raise AlpacaSafetyError("Unverified full exit. Preserve open state for reconciliation.")
+    realized_pnl = round((exit_fill_price - entry_fill_price) * filled_qty, 6)
+    decision = (state.get("exit_intent") or {}).get("decision_at") or now_et.isoformat()
     state["status"] = "closed"
     state["closed_reason"] = reason
     state["closed_at_et"] = now_et.isoformat()
@@ -247,7 +283,8 @@ def _record_closed_state(
     state["exit_order_status"] = order_status
     state["realized_pnl"] = realized_pnl
     state["exit_order"] = order_result
-    save_open_position_state(state)
+    # Persist the idempotent ledger first. A crash here leaves an open
+    # position for reconciliation, never an unlogged closed position.
 
     _append_exit_log(
         {
@@ -272,86 +309,71 @@ def _record_closed_state(
             "entry_decision_id": state.get("entry_decision_id"),
             "entry_features_json": json.dumps(state.get("entry_features", {}), sort_keys=True, default=str),
             "entry_alignment_json": json.dumps(state.get("market_data_alignment", {}), sort_keys=True, default=str),
-            "exit_decision_at_et": now_et.isoformat(),
+            "entry_order_filled_at": state.get("entry_filled_at"),
+            "entry_order_submitted_at": (state.get("entry_order") or {}).get("final_order", {}).get("submitted_at"),
+            "exit_order_submitted_at": final_order.get("submitted_at"),
+            "exit_decision_at_et": decision,
             "exit_order_filled_at": final_order.get("filled_at", ""),
             "protective_stop_final_status": state.get("protective_stop_status"),
         }
     )
+    save_open_position_state(state)
     return state
 
 
-def _recover_orphaned_strategy_position(
-    broker: AlpacaPaperBroker,
-    *,
-    open_positions: dict[str, dict],
-    confirm: str,
-    now_et: pd.Timestamp,
-    timestamp_tag: str,
-) -> dict[str, Any] | None:
-    """
-    If repository state was lost but Alpaca still holds a position created by
-    this strategy, flatten it rather than leaving an unmanaged overnight risk.
+def _recover_orphaned_strategy_position(broker, *, open_positions, now_et, previous=None):
+    """Reconstruct a provable orphan. Never trade based on symbol alone.
 
-    Manual/non-strategy positions are never touched.
+    Protect unrelated manual holdings, even after a previous strategy trade in
+    the same name. Use the regular cancel/recheck/exit path for any recovery.
     """
-    strategy_orders = [
-        order
-        for order in broker.all_orders()
-        if str(order.get("client_order_id", "")).startswith("paper-entry-")
-        and str(order.get("status", "")).lower() == "filled"
-    ]
-
+    history, active = broker.all_orders(), broker.open_orders()
+    candidates = []
     for symbol, position in open_positions.items():
-        matching = [
-            order for order in strategy_orders
-            if str(order.get("symbol", "")).upper() == symbol
-        ]
-        if not matching:
+        if symbol not in WATCHLIST or str(position.get("side", "")).lower().split(".")[-1] != "long":
             continue
-
-        matching.sort(key=lambda x: str(x.get("filled_at", "")), reverse=True)
-        entry = matching[0]
-        client_entry_id = str(entry.get("client_order_id", ""))
-        signal_date = client_entry_id.rsplit("-", 1)[-1]
-
-        # Do not touch an unrelated/manual position merely because this symbol
-        # was traded by the strategy months ago. Recovery is limited to a very
-        # recent strategy entry, allowing for a weekend.
-        try:
-            entry_date = pd.Timestamp(signal_date).date()
-            age_days = (now_et.date() - entry_date).days
-        except Exception:
+        related = [o for o in history if o.get("symbol") == symbol and number(o.get("filled_qty")) > 0]
+        if not related or any(not o.get("filled_at") for o in related):
             continue
-        if age_days < 0 or age_days > 4:
+        related.sort(key=lambda o: pd.Timestamp(o["filled_at"]), reverse=True)
+        order = related[0]
+        match = re.fullmatch(rf"paper-entry-{re.escape(symbol)}-(\d{{4}}-\d{{2}}-\d{{2}})(?:-retry-\d+)?",
+                             str(order.get("client_order_id", "")))
+        if not match or order.get("status") != "filled" or order.get("side") != "buy":
             continue
-
-        qty = _safe_float(position.get("qty"))
-        if qty <= 0:
+        filled = pd.Timestamp(order["filled_at"]).tz_convert(CONFIG.timezone)
+        day = match.group(1)
+        if (str(filled.date()) != day or filled > now_et or (now_et.date() - filled.date()).days > 4
+                or (previous or {}).get("signal_date") == day
+                or quantity(position["qty"]) != quantity(order["filled_qty"])
+                or abs(number(position["avg_entry_price"]) - number(order["filled_avg_price"])) > number("0.005")):
             continue
-
-        exit_client_id = f"paper-exit-recovery-{symbol}-{signal_date}"
-        order_result = broker.submit_market_sell(
-            symbol=symbol,
-            qty=qty,
-            confirm=confirm,
-            client_order_id=exit_client_id,
-        )
-        final = order_result.get("final_order", {})
-        return _write_and_return(
-            "alpaca_paper_position_monitor",
-            {
-                "paper_only": True,
-                "action": "recovery_exit",
-                "reason": "orphaned_strategy_position_without_state",
-                "symbol": symbol,
-                "qty": qty,
-                "order_result": order_result,
-                "timestamp_et": now_et.isoformat(),
-            },
-            timestamp_tag,
-        )
-
-    return None
+        # Another same-day fill could indicate mixed ownership or a partial exit.
+        if any(pd.Timestamp(o["filled_at"]).tz_convert(CONFIG.timezone).date() == filled.date()
+               for o in related[1:]):
+            continue
+        working = [o for o in active if o.get("symbol") == symbol]
+        if len(working) > 1:
+            continue
+        state = {
+            "symbol": symbol, "status": "open", "signal_date": day, "recovery_only": True,
+            "qty": float(position["qty"]), "entry_fill_price": float(order["filled_avg_price"]),
+            "opened_at_et": filled.isoformat(), "entry_filled_at": filled.isoformat(),
+            "entry_order": {"final_order": order}, "client_order_id": order["client_order_id"],
+            "entry_decision_id": order["client_order_id"],
+        }
+        if working:
+            stop = working[0]
+            if not re.fullmatch(rf"paper-protective-stop-{re.escape(symbol)}-{day}(?:-r\d+)?",
+                                str(stop.get("client_order_id"))):
+                continue
+            state.update(protective_stop_order_id=stop.get("id"),
+                         protective_stop_client_order_id=stop["client_order_id"],
+                         protective_stop_status=stop.get("status"), stop_loss=stop.get("stop_price"))
+            if not valid_stop(stop, state, state["qty"], pending=True):
+                continue
+        candidates.append(state)
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
@@ -365,42 +387,33 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
     }
     state = load_open_position_state()
 
+    def report(action, reason, **extra):
+        return _write_and_return("alpaca_paper_position_monitor", {
+            "paper_only": True, "action": action, "reason": reason,
+            "symbol": (state or {}).get("symbol"), "timestamp_et": now_et.isoformat(), **extra,
+        }, timestamp_tag)
+
     if not state or state.get("status") != "open":
-        if open_positions:
-            recovered = _recover_orphaned_strategy_position(
-                broker,
-                open_positions=open_positions,
-                confirm=confirm,
-                now_et=now_et,
-                timestamp_tag=timestamp_tag,
-            )
-            if recovered is not None:
-                return recovered
-
-            return _write_and_return(
-                "alpaca_paper_position_monitor",
-                {
-                    "paper_only": True,
-                    "action": "none",
-                    "reason": "unmanaged_non_strategy_broker_position",
-                    "open_positions": list(open_positions.values()),
-                    "timestamp_et": now_et.isoformat(),
-                },
-                timestamp_tag,
-            )
-
-        return _write_and_return(
-            "alpaca_paper_position_monitor",
-            {
-                "paper_only": True,
-                "action": "none",
-                "reason": "no_open_position_tracked",
-                "timestamp_et": now_et.isoformat(),
-            },
-            timestamp_tag,
+        if not open_positions:
+            return report("none", "no_open_position_tracked")
+        recovered = _recover_orphaned_strategy_position(
+            broker, open_positions=open_positions, now_et=now_et, previous=state,
         )
+        if not recovered:
+            return report("reconciliation_required", "broker_position_ownership_unverified",
+                          open_position_count=len(open_positions))
+        state = recovered
+        save_open_position_state(state)
 
     symbol = str(state.get("symbol", "")).upper().strip()
+    # Resolve a delayed partial entry before trusting the originally observed size.
+    if state.get("entry_order_status") and state["entry_order_status"] not in TERMINAL:
+        actual = broker.get_order_by_client_order_id(state["client_order_id"])
+        if (actual.get("status") not in TERMINAL or actual.get("symbol") != symbol
+                or actual.get("side") != "buy" or quantity(actual["filled_qty"]) != quantity(state["qty"])):
+            return report("reconciliation_required", "entry_unresolved_or_size_changed")
+        state["entry_order_status"] = actual["status"]
+        save_open_position_state(state)
     # Reconcile a potentially accepted exit before attempting new protection or
     # submitting another sell. A timeout is not proof that the broker rejected it.
     intent = state.get("exit_intent") or {}
@@ -409,12 +422,14 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
     if not intent.get("client_order_id"):
         recovered_id = f"paper-exit-{symbol}-{state.get('signal_date', '')}"
         candidate = broker.get_order_by_client_order_id(recovered_id)
+        if candidate and candidate.get("status") in INACTIVE and number(candidate.get("filled_qty")) == 0:
+            recovered_id, candidate = broker.resolve_order_id(recovered_id, retry_zero=True)
         if candidate:
             if (str(candidate.get("symbol", "")).upper() != symbol
                     or str(candidate.get("side", "")).lower() != "sell"):
                 raise RuntimeError("Deterministic exit ID does not match the tracked paper position.")
             if (str(candidate.get("status", "")).lower() == "filled"
-                    and abs(_safe_float(candidate.get("filled_qty")) - _safe_float(state.get("qty"))) >= 0.000001):
+                    and quantity(candidate.get("filled_qty")) != quantity(state.get("qty"))):
                 return _write_and_return("alpaca_paper_position_monitor", {
                     "paper_only": True, "action": "exit_pending_or_partial",
                     "reason": "recovered_exit_quantity_mismatch",
@@ -423,6 +438,11 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
             intent = {"client_order_id": recovered_id, "reason": "recovered_unpublished_exit"}
     if intent.get("client_order_id"):
         prior = broker.get_order_by_client_order_id(intent["client_order_id"])
+        if prior and prior.get("status") in INACTIVE and number(prior.get("filled_qty")) == 0:
+            next_id, prior = broker.resolve_order_id(
+                f"paper-exit-{symbol}-{state['signal_date']}", retry_zero=True)
+            if prior:
+                intent["client_order_id"] = next_id
         prior_status = str(prior.get("status", "")).lower()
         if prior_status == "filled":
             if symbol in open_positions:
@@ -431,16 +451,21 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
                     "reason": "exit_filled_position_snapshot_still_visible",
                     "symbol": symbol, "timestamp_et": now_et.isoformat(),
                 }, timestamp_tag)
+            if (prior.get("side") != "sell" or prior.get("symbol") != symbol
+                    or quantity(prior["filled_qty"]) != quantity(state["qty"])):
+                return report("reconciliation_required", "mismatched_previous_exit")
             # A resting stop must be confirmed terminal before closing state.
             stop = _protective_snapshot(broker, state)
             if state.get("protective_stop_order_id") or state.get("protective_stop_client_order_id"):
                 if str(stop.get("status", "")).lower() not in {"canceled", "cancelled", "expired", "rejected", "filled"}:
-                    stop = _cancel_protective_stop(broker, state)
+                    stop = _cancel_protective_stop(broker, state, confirm=confirm)
                 if str(stop.get("status", "")).lower() not in {"canceled", "cancelled", "expired", "rejected", "filled"}:
                     return _write_and_return("alpaca_paper_position_monitor", {
                         "paper_only": True, "action": "reconciliation_blocked_unconfirmed_stop",
                         "symbol": symbol, "timestamp_et": now_et.isoformat(),
                     }, timestamp_tag)
+                if stop.get("status") == "filled" or number(stop.get("filled_qty", 0)) > 0:
+                    return report("reconciliation_required", "multiple_exit_fills_detected")
                 _save_protective_snapshot(state, stop)
             _record_closed_state(
                 state, reason=intent["reason"], now_et=now_et,
@@ -474,8 +499,9 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
         o for o in broker.open_orders()
         if str(o.get("symbol", "")).upper() == symbol
         and str(o.get("side", "")).lower() == "sell"
-        and str(o.get("id", "")) != str(state.get("protective_stop_order_id") or "")
-        and str(o.get("client_order_id", "")) != str(state.get("protective_stop_client_order_id") or "")
+        and not ((state.get("protective_stop_order_id") and o.get("id") == state["protective_stop_order_id"])
+                 or (state.get("protective_stop_client_order_id")
+                     and o.get("client_order_id") == state["protective_stop_client_order_id"]))
     ]
     if conflicting:
         return _write_and_return("alpaca_paper_position_monitor", {
@@ -528,7 +554,7 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
         # complete; otherwise it could sell after the position is gone.
         if state.get("protective_stop_order_id") or state.get("protective_stop_client_order_id"):
             if protective_status not in {"canceled", "cancelled", "expired", "rejected"}:
-                protective = _cancel_protective_stop(broker, state)
+                protective = _cancel_protective_stop(broker, state, confirm=confirm)
                 protective_status = str(protective.get("status", "")).lower()
             if protective_status not in {"canceled", "cancelled", "expired", "rejected"}:
                 state["protective_stop_error"] = "stop cancellation unconfirmed during reconciliation"
@@ -546,36 +572,15 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
                 )
             _save_protective_snapshot(state, protective)
 
-        state["status"] = "closed"
-        state["closed_reason"] = "reconciled_no_broker_position"
-        state["closed_at_et"] = now_et.isoformat()
-        save_open_position_state(state)
-        return _write_and_return(
-            "alpaca_paper_position_monitor",
-            {
-                "paper_only": True,
-                "action": "reconciled",
-                "reason": "broker_shows_no_matching_position",
-                "symbol": symbol,
-                "protective_order": protective,
-                "timestamp_et": now_et.isoformat(),
-            },
-            timestamp_tag,
-        )
+        # A missing position alone is not proof of a fill. Retain the
+        # record and block new entries while the broker history is ambiguous.
+        return report("reconciliation_required", "broker_flat_without_confirmed_exit")
 
-    broker_qty = _safe_float(open_positions[symbol].get("qty"))
-    if broker_qty <= 0:
-        return _write_and_return(
-            "alpaca_paper_position_monitor",
-            {
-                "paper_only": True,
-                "action": "none",
-                "reason": "non_positive_broker_quantity",
-                "symbol": symbol,
-                "timestamp_et": now_et.isoformat(),
-            },
-            timestamp_tag,
-        )
+    broker_qty = float(quantity(open_positions[symbol].get("qty")))
+    if protective.get("status") == "filled":
+        return report("awaiting_broker_position_reconciliation", "stop_filled_position_still_visible")
+    if quantity(broker_qty) != quantity(state["qty"]):
+        return report("reconciliation_required", "broker_quantity_differs_from_entry")
 
     # Never carry a strategy position into a later trading date.
     signal_date = str(state.get("signal_date", ""))
@@ -590,53 +595,59 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
         )
     except Exception as exc:  # noqa: BLE001
         state["protective_stop_status"] = "repair_failed"
-        state["protective_stop_error"] = str(exc)
+        state["protective_stop_error"] = type(exc).__name__
         save_open_position_state(state)
         protective = {}
 
+    if protective.get("status") == "filled":
+        return report("awaiting_broker_position_reconciliation", "stop_filled_during_repair")
     cutoff = _market_cutoff_et(broker, now_et)
-    eod_due = cutoff is not None and now_et >= cutoff
+    if cutoff is None:
+        return report("reconciliation_required", "market_closed_or_cutoff_unknown")
+    eod_due = now_et >= cutoff
 
     latest = None
     data_stale = False
     data_error = ""
-    try:
-        data = fetch_intraday_data(
-            [symbol],
-            period=period,
-            interval=CONFIG.interval,
-            timezone=CONFIG.timezone,
-        )
-        data = add_indicators(data)
-        capture_frame(data, "monitor")
-        symbol_data = data[data["symbol"] == symbol].sort_values("timestamp")
-        latest = _latest_completed_row(symbol_data, now_et)
-        if latest is not None:
-            expected = _expected_completed_timestamp(now_et).floor("min")
-            actual = pd.Timestamp(latest["timestamp"]).floor("min")
-            data_stale = actual != expected
-    except Exception as exc:  # noqa: BLE001
-        data_error = str(exc)
-        data_stale = True
+    # A discretionary data fetch must never delay a time-critical flatten.
+    if not (stale_overnight or eod_due or state.get("recovery_only")):
+        try:
+            data = fetch_intraday_data(
+                [symbol],
+                period=period,
+                interval=CONFIG.interval,
+                timezone=CONFIG.timezone,
+            )
+            data = add_indicators(data)
+            capture_frame(data, "monitor")
+            symbol_data = data[data["symbol"] == symbol].sort_values("timestamp")
+            latest = _latest_completed_row(symbol_data, now_et)
+            data_stale = latest is None
+            if latest is not None:
+                expected = _expected_completed_timestamp(now_et).floor("min")
+                actual = pd.Timestamp(latest["timestamp"])
+                data_stale = actual != expected
+        except Exception as exc:  # noqa: BLE001
+            data_error = type(exc).__name__
+            data_stale = True
 
     stop_loss = _safe_float(state.get("stop_loss") or state.get("stop_loss_preview"))
     take_profit = _safe_float(state.get("take_profit") or state.get("take_profit_preview"))
 
     exit_reason = None
-    if stale_overnight:
+    if state.get("recovery_only"):
+        exit_reason = "orphaned_strategy_position_without_state"
+    elif stale_overnight:
         exit_reason = "stale_overnight_position"
     elif eod_due:
         exit_reason = "end_of_day"
     elif latest is not None and not data_stale:
-        if stop_loss and float(latest["low"]) <= stop_loss:
-            exit_reason = "stop_loss"
-        elif take_profit and float(latest["high"]) >= take_profit:
-            exit_reason = "take_profit"
-        else:
-            exit_now, reason = momentum_exit_signal(latest)
-            if exit_now:
-                exit_reason = reason
+        exit_reason = _bar_exit(latest, state)
 
+    if protective.get("status") == "pending_new" and not exit_reason:
+        return report("reconciliation_required", "protective_stop_pending_acceptance")
+    if not protective and not exit_reason:
+        return report("reconciliation_required", "protective_stop_not_verified")
     if exit_reason is None:
         return _write_and_return(
             "alpaca_paper_position_monitor",
@@ -662,7 +673,10 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
     # Cancel the resting protective stop before a discretionary market exit to
     # avoid a later oversell. If it filled during cancellation, reconciliation
     # below will observe no remaining broker position.
-    protective_cancel = _cancel_protective_stop(broker, state)
+    if confirm != EXIT_CONFIRM_VALUE or not broker.exit_submission_enabled():
+        return report("exit_blocked_unauthorized", "exit_disabled_protection_preserved")
+    broker.assert_account_can_trade()
+    protective_cancel = _cancel_protective_stop(broker, state, confirm=confirm)
     cancel_status = str(protective_cancel.get("status", "")).lower()
 
     # A cancel request is not a confirmed cancellation. If Alpaca times out
@@ -697,41 +711,46 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
                     "paper_only": True,
                     "action": "exit_blocked_untracked_sell_orders",
                     "symbol": symbol,
-                    "open_sell_orders": open_sell_orders,
+                    "open_sell_count": len(open_sell_orders),
                     "timestamp_et": now_et.isoformat(),
                 },
                 timestamp_tag,
             )
 
+    if number(protective_cancel.get("filled_qty", 0)) > 0 and cancel_status != "filled":
+        return report("reconciliation_required", "partial_protective_fill")
+    if any(o.get("symbol") == symbol and o.get("side") == "sell" for o in broker.open_orders()):
+        return report("exit_blocked_untracked_sell_orders", "remaining_sell_order_after_cancel")
     remaining_before_exit = {
         str(position.get("symbol", "")).upper(): position
         for position in broker.open_positions()
     }
-    qty = _safe_float(remaining_before_exit.get(symbol, {}).get("qty"))
+    qty = float(quantity(remaining_before_exit[symbol]["qty"])) if symbol in remaining_before_exit else 0
 
     if qty <= 0:
         protective_after = _protective_snapshot(broker, state)
-        if str(protective_after.get("status", "")).lower() == "filled":
-            filled_qty = _safe_float(protective_after.get("filled_qty"))
-            exit_fill_price = _safe_float(protective_after.get("filled_avg_price"))
-            client_id = str(protective_after.get("client_order_id", ""))
-            result = {
-                "paper_only": True,
-                "order_kind": "protective_stop_sell",
-                "final_order": protective_after,
-            }
-            _record_closed_state(
-                state,
-                reason="stop_loss_broker",
-                now_et=now_et,
-                client_order_id=client_id,
-                filled_qty=filled_qty,
-                exit_fill_price=exit_fill_price,
-                order_status="filled",
-                order_result=result,
-                evaluated_bar=str(latest["timestamp"]) if latest is not None else "",
-                evaluated_close=float(latest["close"]) if latest is not None else None,
-            )
+        if str(protective_after.get("status", "")).lower() != "filled":
+            return report("reconciliation_required", "position_disappeared_without_stop_fill")
+        filled_qty = _safe_float(protective_after.get("filled_qty"))
+        exit_fill_price = _safe_float(protective_after.get("filled_avg_price"))
+        client_id = str(protective_after.get("client_order_id", ""))
+        result = {
+            "paper_only": True,
+            "order_kind": "protective_stop_sell",
+            "final_order": protective_after,
+        }
+        _record_closed_state(
+            state,
+            reason="stop_loss_broker",
+            now_et=now_et,
+            client_order_id=client_id,
+            filled_qty=filled_qty,
+            exit_fill_price=exit_fill_price,
+            order_status="filled",
+            order_result=result,
+            evaluated_bar=str(latest["timestamp"]) if latest is not None else "",
+            evaluated_close=float(latest["close"]) if latest is not None else None,
+        )
         return _write_and_return(
             "alpaca_paper_position_monitor",
             {
@@ -761,6 +780,8 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
             timestamp_tag,
         )
 
+    if quantity(qty) != quantity(state["qty"]):
+        return report("reconciliation_required", "position_changed_during_cancel")
     client_order_id = f"paper-exit-{symbol}-{state.get('signal_date', '')}"
     state["exit_intent"] = {
         "client_order_id": client_order_id, "reason": exit_reason,
@@ -777,6 +798,9 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
     )
     final_order = order_result.get("final_order", {})
     final_status = str(final_order.get("status", "")).lower()
+    if final_order.get("client_order_id"):
+        state["exit_intent"]["client_order_id"] = client_order_id = final_order["client_order_id"]
+        save_open_position_state(state)
     filled_qty = _safe_float(final_order.get("filled_qty"))
     exit_fill_price = _safe_float(final_order.get("filled_avg_price"))
 
@@ -784,10 +808,9 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
         str(position.get("symbol", "")).upper(): position
         for position in broker.open_positions()
     }
-    remaining_qty = _safe_float(remaining_positions.get(symbol, {}).get("qty"))
+    remaining_qty = float(quantity(remaining_positions[symbol]["qty"])) if symbol in remaining_positions else 0
 
     if remaining_qty > 0:
-        state["qty"] = remaining_qty
         state["last_exit_attempt"] = {
             "reason": exit_reason,
             "timestamp_et": now_et.isoformat(),
@@ -799,7 +822,8 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
 
         # Do not place a competing stop while an accepted market sell can
         # still execute. A terminal partial fill needs explicit accounting.
-        if final_status in {"canceled", "cancelled", "expired", "rejected"}:
+        if (final_status in INACTIVE and number(final_order.get("filled_qty")) >= 0
+                and number(remaining_qty) + number(filled_qty) == quantity(state["qty"])):
             try:
                 _ensure_protective_stop(broker, state, qty=remaining_qty, confirm=confirm)
             except Exception as exc:
@@ -823,12 +847,14 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
             timestamp_tag,
         )
 
+    if final_status != "filled" or filled_qty != qty or exit_fill_price <= 0:
+        return report("exit_pending_or_partial", "flat_snapshot_without_full_exit_fill")
     _record_closed_state(
         state,
         reason=exit_reason,
         now_et=now_et,
         client_order_id=client_order_id,
-        filled_qty=filled_qty or qty,
+        filled_qty=filled_qty,
         exit_fill_price=exit_fill_price,
         order_status=final_status,
         order_result=order_result,
@@ -843,9 +869,8 @@ def run_position_monitor(*, period: str, confirm: str) -> dict[str, Any]:
             "action": "closed_position",
             "reason": exit_reason,
             "symbol": symbol,
-            "qty": filled_qty or qty,
+            "qty": filled_qty,
             "entry_fill_price": state.get("entry_fill_price"),
-            "exit_fill_price": exit_fill_price or None,
             "realized_pnl": state.get("realized_pnl"),
             "evaluated_bar": str(latest["timestamp"]) if latest is not None else None,
             "evaluated_close": float(latest["close"]) if latest is not None else None,
@@ -868,8 +893,9 @@ def main() -> int:
     parser.add_argument("--confirm", default="")
     args = parser.parse_args()
 
-    run_position_monitor(period=args.period, confirm=args.confirm)
-    return 0
+    result = run_position_monitor(period=args.period, confirm=args.confirm)
+    from daytrading.diagnostics import ALERT_ACTIONS
+    return int(result.get("action") in ALERT_ACTIONS)
 
 
 if __name__ == "__main__":

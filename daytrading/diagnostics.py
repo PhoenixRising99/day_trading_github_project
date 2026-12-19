@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DIAGNOSTICS_DIR = ROOT / "data" / "logs" / "diagnostics"
 GAP_THRESHOLD_MINUTES = 12
 ALERT_ACTIONS = {
+    "reconciliation_required",
+    "exit_blocked_unauthorized",
     "exit_blocked_unconfirmed_protective_cancel",
     "exit_blocked_untracked_sell_orders",
     "reconciliation_blocked_unconfirmed_stop",
@@ -28,7 +30,7 @@ SCAN_FIELDS = (
     "symbol", "data_timestamp", "signal", "raw_signal_before_time_filter",
     "setup_score", "setup_max_score", "reason", "rsi_14", "volume_ratio",
     "vwap", "vwap_distance_atr", "market_filter_ok", "entry_preview",
-    "passed_checks", "failed_checks",
+    "passed_checks", "failed_checks", "input_complete",
 )
 SELECTED_FIELDS = (
     "symbol", "data_timestamp", "signal_date", "setup_score", "setup_max_score",
@@ -153,6 +155,8 @@ def write_event(kind: str, result: dict[str, Any], *,
         "exit_reason": result.get("exit_reason"),
         "evaluated_close": _simple(result.get("evaluated_close")),
         "exit_fill_price": _simple(result.get("exit_fill_price")),
+        "entry_order_submitted_at": ((result.get("order_result") or {}).get("final_order") or {}).get("submitted_at") if kind == "entry" else None,
+        "entry_order_filled_at": ((result.get("order_result") or {}).get("final_order") or {}).get("filled_at") if kind == "entry" else None,
         "exit_order_submitted_at": result.get("exit_order_submitted_at"),
         "exit_order_filled_at": result.get("exit_order_filled_at"),
         "data_error_type": result.get("data_error_type"),
@@ -161,7 +165,6 @@ def write_event(kind: str, result: dict[str, Any], *,
     }
     previous = last_event(kind, directory=directory, now=now) if kind == "monitor" else None
     if (kind == "monitor" and previous and previous.get("state_open_after")
-            and record["state_open_after"]
             and previous.get("state_signal_date") == record["state_signal_date"]
             and previous.get("symbol") == record["symbol"]):
         age = (now - datetime.fromisoformat(previous["timestamp_utc"])).total_seconds() / 60
@@ -180,9 +183,13 @@ def write_event(kind: str, result: dict[str, Any], *,
         if record.get("monitoring_gap_minutes"):
             _alert(f"Paper monitoring gap {record['monitoring_gap_minutes']} min "
                    f"for {record['symbol']} (run {record['run_id']}).")
-        elif record.get("action") in ALERT_ACTIONS:
+        if record.get("action") in ALERT_ACTIONS:
             _alert(f"Paper monitor requires attention: {record['action']} "
                    f"for {record['symbol']} (run {record['run_id']}).")
+        elif kind == "entry" and (str(record["outcome"]).startswith(("entry_not_filled", "market_context_stale"))
+                                   or record["outcome"] in {"blocked_incomplete_watchlist", "blocked_expired_entry_signal",
+                                                            "blocked_entry_or_protection_disabled", "blocked_invalid_sizing_or_levels"}):
+            _alert(f"Paper entry check requires attention: {record['outcome']}.")
         elif (kind == "monitor" and record["state_open_after"]
               and str(record["state_protective_stop_status"]).startswith("repair_failed")):
             _alert(f"Broker protective stop repair failed for {record['symbol']}.")
@@ -190,7 +197,7 @@ def write_event(kind: str, result: dict[str, Any], *,
 
 
 def watchdog_status(*, now: datetime | None = None, state: dict | None = None,
-                    previous: dict | None = None, threshold_minutes: float = 23) -> dict:
+                    previous: dict | None = None, threshold_minutes: float = GAP_THRESHOLD_MINUTES) -> dict:
     """Detect persistently missing heartbeats; read-only, no broker API calls."""
     now = (now or datetime.now(timezone.utc)).astimezone(ET)
     state = state if state is not None else _safe_state()

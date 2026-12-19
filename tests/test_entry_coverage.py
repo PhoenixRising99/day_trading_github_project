@@ -2,6 +2,7 @@
 import unittest
 
 from audit.entry_coverage import summarize_coverage
+from daytrading.config import WATCHLIST
 
 
 def event(minute, *, outcome="no_active_signal", scanned=True, candidate=None):
@@ -9,7 +10,9 @@ def event(minute, *, outcome="no_active_signal", scanned=True, candidate=None):
         "kind": "entry",
         "timestamp_et": f"2026-11-16T10:{minute:02d}:51-05:00",
         "outcome": outcome,
-        "scan_summary": ([candidate] if candidate else []) if scanned else None,
+        "scan_summary": ([candidate] if candidate else [
+            {"symbol": symbol, "aligned_to_expected_bar": True, "signal": False}
+            for symbol in WATCHLIST]) if scanned else None,
         "market_data_alignment": {
             "market_context_aligned": True, "missing_or_stale_symbols": [],
         } if scanned else None,

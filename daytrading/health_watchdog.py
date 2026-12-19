@@ -8,7 +8,7 @@ import os
 import subprocess
 from datetime import datetime, timezone
 
-from daytrading.diagnostics import _alert, watchdog_status, last_event, _safe_state
+from daytrading.diagnostics import GAP_THRESHOLD_MINUTES, _alert, watchdog_status, last_event, _safe_state
 
 ACTIVE = {"queued", "in_progress", "waiting", "requested", "pending"}
 
@@ -23,7 +23,7 @@ def incident_key(state, previous, age):
         (previous or {}).get("id") or state.get("opened_at_et"),
     ))
     # Repeat once per elapsed incident hour, not every 15 minutes.
-    bucket = int(max(0, float(age or 0) - 23) // 60)
+    bucket = int(max(0, float(age or 0) - GAP_THRESHOLD_MINUTES) // 60)
     return "paper-watchdog-" + hashlib.sha256(base.encode()).hexdigest()[:24] + "-" + str(bucket)
 
 

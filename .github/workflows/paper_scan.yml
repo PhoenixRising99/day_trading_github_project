@@ -62,7 +62,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase --autostash || true
+          git pull --rebase --autostash
           git add data/logs/paper_trading/paper_trade_journal.csv
           if git diff --cached --quiet; then
             echo "No journal changes to commit."

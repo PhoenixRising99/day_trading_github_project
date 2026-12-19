@@ -37,18 +37,8 @@ permissions:
 env:
   PYTHONUNBUFFERED: "1"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
-  ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
   ALPACA_PAPER: "true"
   PAPER_CAPTURE_MARKET_DATA: "1"
-  DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-
-  # Backward-compatible global switch.
-  ALPACA_PAPER_ORDER_SUBMISSION_ENABLED: ${{ secrets.ALPACA_PAPER_ORDER_SUBMISSION_ENABLED }}
-
-  # Optional separate switches. If unset, code falls back to the global switch.
-  ALPACA_PAPER_ENTRY_SUBMISSION_ENABLED: ${{ secrets.ALPACA_PAPER_ENTRY_SUBMISSION_ENABLED }}
-  ALPACA_PAPER_EXIT_SUBMISSION_ENABLED: ${{ secrets.ALPACA_PAPER_EXIT_SUBMISSION_ENABLED }}
 
 concurrency:
   group: alpaca-paper-trading-session
@@ -80,6 +70,12 @@ jobs:
 
       - name: Run trading cycle or bounded session
         env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          ALPACA_PAPER_ORDER_SUBMISSION_ENABLED: ${{ secrets.ALPACA_PAPER_ORDER_SUBMISSION_ENABLED }}
+          ALPACA_PAPER_ENTRY_SUBMISSION_ENABLED: ${{ secrets.ALPACA_PAPER_ENTRY_SUBMISSION_ENABLED }}
+          ALPACA_PAPER_EXIT_SUBMISSION_ENABLED: ${{ secrets.ALPACA_PAPER_EXIT_SUBMISSION_ENABLED }}
           CONFIRM_ENTRY_INPUT: ${{ github.event.inputs.confirm_entry }}
           CONFIRM_EXIT_INPUT: ${{ github.event.inputs.confirm_exit }}
           ALLOW_OUTSIDE_ENTRY_WINDOW_INPUT: ${{ github.event.inputs.allow_outside_entry_window }}

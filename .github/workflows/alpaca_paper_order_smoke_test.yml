@@ -25,12 +25,11 @@ permissions:
 
 env:
   PYTHONUNBUFFERED: "1"
-  ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
-  ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
   ALPACA_PAPER: "true"
 
 jobs:
   alpaca-paper-order-test:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -50,16 +49,23 @@ jobs:
           pip install -r requirements.txt
 
       - name: Submit and cancel paper test order
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          TEST_SYMBOL: ${{ inputs.symbol }}
+          TEST_QTY: ${{ inputs.qty }}
+          TEST_PRICE: ${{ inputs.limit_price }}
+          TEST_CONFIRM: ${{ inputs.confirm }}
         run: |
           python alpaca_paper_order_test.py \
-            --symbol "${{ inputs.symbol }}" \
-            --qty "${{ inputs.qty }}" \
-            --limit-price "${{ inputs.limit_price }}" \
-            --confirm "${{ inputs.confirm }}"
+            --symbol "$TEST_SYMBOL" \
+            --qty "$TEST_QTY" \
+            --limit-price "$TEST_PRICE" \
+            --confirm "$TEST_CONFIRM"
 
       - name: Upload broker order artifacts
         uses: actions/upload-artifact@v4
         with:
           name: alpaca-paper-order-test-${{ github.run_id }}-${{ github.run_attempt }}
-          path: data/logs/broker/
+          path: data/logs/broker/alpaca_paper_order_test_*.json
           retention-days: 14

@@ -13,11 +13,10 @@ env:
   PYTHONUNBUFFERED: "1"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   ALPACA_PAPER: "true"
-  ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
-  ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
 
 jobs:
   reconcile-paper-only:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -36,6 +35,9 @@ jobs:
           pip install -r requirements.txt
 
       - name: Inspect paper positions and protective orders without submitting trades
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
         run: python -m audit.broker_reconcile
 
       - name: Upload reconciliation result

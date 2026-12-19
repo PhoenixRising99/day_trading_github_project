@@ -8,12 +8,11 @@ permissions:
 
 env:
   PYTHONUNBUFFERED: "1"
-  ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
-  ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
   ALPACA_PAPER: "true"
 
 jobs:
   alpaca-paper-check:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -33,6 +32,9 @@ jobs:
           pip install -r requirements.txt
 
       - name: Test Alpaca paper connection
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
         run: |
           python alpaca_connection_check.py
 
@@ -40,5 +42,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: alpaca-paper-connection-check-${{ github.run_id }}-${{ github.run_attempt }}
-          path: data/logs/broker/
+          path: data/logs/broker/alpaca_connection_summary_*.json
           retention-days: 14

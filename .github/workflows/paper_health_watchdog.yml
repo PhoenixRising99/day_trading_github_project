@@ -21,7 +21,6 @@ concurrency:
 env:
   PYTHONUNBUFFERED: "1"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
 
 jobs:
   stale-monitor-check:
@@ -50,6 +49,7 @@ jobs:
         id: heartbeat
         if: ${{ github.event_name != 'workflow_run' }}
         env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           GH_TOKEN: ${{ github.token }}
         run: python -m daytrading.health_watchdog
 
@@ -85,6 +85,7 @@ jobs:
       - name: Alert on failed trading workflow
         if: ${{ github.event_name == 'workflow_run' }}
         env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
           SOURCE_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         run: python -m daytrading.alert_failure

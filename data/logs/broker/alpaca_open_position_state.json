@@ -100,7 +100,7 @@
   },
   "protective_stop_client_order_id": "paper-protective-stop-NVDA-2026-12-24",
   "protective_stop_order_id": "932cf528-2130-40ee-9ae3-891dd45ddf92",
-  "protective_stop_status": "new",
+  "protective_stop_status": "canceled",
   "protective_stop_price": 141.3894,
   "protective_stop_order": {
     "paper_only": true,
@@ -136,7 +136,7 @@
       "order_type": "stop",
       "order_class": "simple",
       "time_in_force": "day",
-      "status": "new",
+      "status": "canceled",
       "qty": "0.167976025",
       "notional": null,
       "limit_price": null,
@@ -145,7 +145,7 @@
       "filled_avg_price": null,
       "submitted_at": "2026-12-24 15:25:48.548931+00:00",
       "filled_at": null,
-      "canceled_at": null,
+      "canceled_at": "2026-12-24 15:45:47.855304+00:00",
       "failed_at": null
     }
   }

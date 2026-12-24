@@ -98,8 +98,8 @@
     ],
     "missing_or_stale_symbols": []
   },
-  "protective_stop_client_order_id": "paper-protective-stop-NVDA-2026-12-24",
-  "protective_stop_order_id": "932cf528-2130-40ee-9ae3-891dd45ddf92",
+  "protective_stop_client_order_id": "paper-protective-stop-NVDA-2026-12-24-r1",
+  "protective_stop_order_id": "2b3f0f25-dd5c-4bbe-b0d3-a6da918f7cb9",
   "protective_stop_status": "canceled",
   "protective_stop_price": 141.3894,
   "protective_stop_order": {
@@ -109,8 +109,8 @@
     "qty_requested": "0.167976025",
     "stop_price": 141.39,
     "submitted_order": {
-      "id": "932cf528-2130-40ee-9ae3-891dd45ddf92",
-      "client_order_id": "paper-protective-stop-NVDA-2026-12-24",
+      "id": "2b3f0f25-dd5c-4bbe-b0d3-a6da918f7cb9",
+      "client_order_id": "paper-protective-stop-NVDA-2026-12-24-r1",
       "symbol": "NVDA",
       "side": "sell",
       "order_type": "stop",
@@ -123,14 +123,14 @@
       "stop_price": "141.39",
       "filled_qty": "0",
       "filled_avg_price": null,
-      "submitted_at": "2026-12-24 15:25:48.548931+00:00",
+      "submitted_at": "2026-12-24 15:46:51.555462+00:00",
       "filled_at": null,
       "canceled_at": null,
       "failed_at": null
     },
     "final_order": {
-      "id": "932cf528-2130-40ee-9ae3-891dd45ddf92",
-      "client_order_id": "paper-protective-stop-NVDA-2026-12-24",
+      "id": "2b3f0f25-dd5c-4bbe-b0d3-a6da918f7cb9",
+      "client_order_id": "paper-protective-stop-NVDA-2026-12-24-r1",
       "symbol": "NVDA",
       "side": "sell",
       "order_type": "stop",
@@ -143,9 +143,9 @@
       "stop_price": "141.39",
       "filled_qty": "0",
       "filled_avg_price": null,
-      "submitted_at": "2026-12-24 15:25:48.548931+00:00",
+      "submitted_at": "2026-12-24 15:46:51.555462+00:00",
       "filled_at": null,
-      "canceled_at": "2026-12-24 15:45:47.855304+00:00",
+      "canceled_at": "2026-12-24 15:46:51.894279+00:00",
       "failed_at": null
     }
   }
